@@ -802,3 +802,238 @@ def test_request_under_limits_is_allowed_for_another_tenant(
     assert response.status_code == 200
     assert response.json()["usage"]["input_tokens"] == 11
     assert len(upstream.requests) == 1
+
+
+def test_exact_cache_second_identical_request_hits_and_records_saved_cost(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(
+        json_responder(completion_payload(content="cached answer"))
+    )
+    db_path = tmp_path / "metering.db"
+    app = make_app(
+        monkeypatch,
+        upstream,
+        model_pricing={
+            "upstream-model": ModelPricing(
+                input_usd_per_million_tokens=0.5,
+                output_usd_per_million_tokens=1.5,
+            )
+        },
+        metering_db_path=db_path,
+    )
+    payload = {
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "ping"}],
+        "temperature": 0.0,
+        "max_tokens": 64,
+        "metadata": {"tenant_id": "tenant-1", "trace_id": "first"},
+    }
+    hit_payload = {
+        **payload,
+        "metadata": {"tenant_id": "tenant-1", "trace_id": "second"},
+    }
+
+    with TestClient(app) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        second = client.post("/v1/chat/completions", json=hit_payload)
+        summary = client.get(
+            "/v1/metering/summary",
+            params={
+                "tenant_id": "tenant-1",
+                "logical_model": "logical-model",
+            },
+        ).json()
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["choices"][0]["message"]["content"] == "cached answer"
+    assert len(upstream.requests) == 1
+    assert upstream.requests[0]["body"]["metadata"] == {
+        "tenant_id": "tenant-1",
+        "trace_id": "first",
+    }
+    assert summary["total_requests"] == 2
+    assert summary["cache_hit_count"] == 1
+    assert summary["total_input_tokens"] == 22
+    assert summary["total_output_tokens"] == 14
+    assert summary["total_cost_usd"] == pytest.approx(0.000016)
+
+    with sqlite3.connect(db_path) as connection:
+        rows = connection.execute(
+            "SELECT cache_hit, cost_usd, saved_cost_usd, estimated "
+            "FROM usage_records ORDER BY rowid"
+        ).fetchall()
+    assert rows[0][0] == 0
+    assert rows[0][1] == pytest.approx(0.000016)
+    assert rows[0][2] is None
+    assert rows[0][3] == 0
+    assert rows[1][0] == 1
+    assert rows[1][1] == 0.0
+    assert rows[1][2] == pytest.approx(0.000016)
+    assert rows[1][3] == 0
+
+
+def test_high_temperature_request_is_not_cached(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        upstream,
+        metering_db_path=tmp_path / "metering.db",
+    )
+    payload = {
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "ping"}],
+        "temperature": 0.7,
+        "metadata": {"tenant_id": "tenant-1"},
+    }
+
+    with TestClient(app) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        second = client.post("/v1/chat/completions", json=payload)
+        summary = client.get(
+            "/v1/metering/summary",
+            params={"tenant_id": "tenant-1"},
+        ).json()
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert len(upstream.requests) == 2
+    assert summary["total_requests"] == 2
+    assert summary["cache_hit_count"] == 0
+
+
+def test_different_tenants_do_not_share_cache(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        upstream,
+        metering_db_path=tmp_path / "metering.db",
+    )
+    base = {
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "ping"}],
+        "temperature": 0.0,
+    }
+
+    with TestClient(app) as client:
+        first = client.post(
+            "/v1/chat/completions",
+            json={**base, "metadata": {"tenant_id": "tenant-a"}},
+        )
+        second = client.post(
+            "/v1/chat/completions",
+            json={**base, "metadata": {"tenant_id": "tenant-b"}},
+        )
+        summary_a = client.get(
+            "/v1/metering/summary",
+            params={"tenant_id": "tenant-a"},
+        ).json()
+        summary_b = client.get(
+            "/v1/metering/summary",
+            params={"tenant_id": "tenant-b"},
+        ).json()
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert len(upstream.requests) == 2
+    assert summary_a["total_requests"] == 1
+    assert summary_a["cache_hit_count"] == 0
+    assert summary_b["total_requests"] == 1
+    assert summary_b["cache_hit_count"] == 0
+
+
+def test_cache_hit_saved_cost_is_unknown_when_upstream_model_unpriced(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(json_responder())
+    db_path = tmp_path / "metering.db"
+    app = make_app(
+        monkeypatch,
+        upstream,
+        model_pricing={},
+        metering_db_path=db_path,
+    )
+    payload = {
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "ping"}],
+        "temperature": 0.0,
+        "metadata": {"tenant_id": "tenant-1"},
+    }
+
+    with TestClient(app) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        second = client.post("/v1/chat/completions", json=payload)
+        summary = client.get(
+            "/v1/metering/summary",
+            params={"tenant_id": "tenant-1"},
+        ).json()
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert len(upstream.requests) == 1
+    assert summary["total_requests"] == 2
+    assert summary["cache_hit_count"] == 1
+    assert summary["total_cost_usd"] is None
+
+    with sqlite3.connect(db_path) as connection:
+        rows = connection.execute(
+            "SELECT cache_hit, cost_usd, saved_cost_usd, estimated "
+            "FROM usage_records ORDER BY rowid"
+        ).fetchall()
+    assert rows[1][0] == 1
+    assert rows[1][1] == 0.0
+    assert rows[1][2] is None
+    assert rows[1][3] == 1
+
+
+def test_streaming_requests_are_not_cached(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(
+        sse_responder(stream_chunks(("Hello",), include_usage=True))
+    )
+    app = make_app(
+        monkeypatch,
+        upstream,
+        metering_db_path=tmp_path / "metering.db",
+    )
+    payload = {
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "ping"}],
+        "stream": True,
+        "temperature": 0.0,
+        "metadata": {"tenant_id": "tenant-1"},
+    }
+
+    with TestClient(app) as client:
+        for _ in range(2):
+            with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json=payload,
+            ) as response:
+                assert response.status_code == 200
+                "".join(response.iter_text())
+        summary = client.get(
+            "/v1/metering/summary",
+            params={"tenant_id": "tenant-1"},
+        ).json()
+
+    assert len(upstream.requests) == 2
+    assert summary["total_requests"] == 2
+    assert summary["cache_hit_count"] == 0

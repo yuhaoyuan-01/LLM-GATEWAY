@@ -111,7 +111,7 @@ Client
 
 `/v1/chat/completions` 在租户限流/配额检查之后、路由与 Provider 调用之前查询精确缓存（`app/cache/exact.py`）。
 
-- 精确 key 包含：`tenant_id`、逻辑模型名、规范化后的 `messages`、`temperature`、`max_tokens`，序列化后取 SHA-256。`metadata` 不进入 key（`tenant_id` 单独从 metadata 提取用于租户隔离），因此同一租户下 metadata 的其他字段变化不影响缓存命中。
+- 精确 key 包含：`tenant_id`、逻辑模型名、规范化后的 `messages`、`temperature`、`max_tokens`，序列化后取 SHA-256。`metadata` 不进入 key（`tenant_id` 单独从 metadata 提取用于租户隔离），并原样透传给上游；因此同一租户下 metadata 的其他字段变化不影响缓存命中。
 - 只缓存非流式请求，且 `temperature is None` 或 `temperature <= GATEWAY_CACHE_MAX_TEMPERATURE`（默认 `0.2`）。`temperature > 0.2` 或 `stream=True` 在代码中显式跳过缓存。
 - 命中时直接返回缓存的 `ChatResponse`，仍写入 `UsageRecord`：`cost_usd=0.0`、`cache_hit=True`，`saved_cost_usd` 按缓存响应对应的上游模型单价和缓存 `usage` 的 token 数估算。若该上游模型没有配置单价，`saved_cost_usd=None` 且 `estimated=True`，不会静默记为 0。
 - 未命中的成功响应在返回前回写缓存；上游错误响应不缓存。命中记录仍计入 metering 的请求数、token 数、`cache_hit_count` 和月度配额统计。

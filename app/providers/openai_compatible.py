@@ -115,6 +115,8 @@ class OpenAICompatibleProvider(Provider):
             payload["max_tokens"] = request.max_tokens
         if request.temperature is not None:
             payload["temperature"] = request.temperature
+        if request.metadata:
+            payload["metadata"] = request.metadata
         if stream:
             payload["stream_options"] = {"include_usage": True}
         return payload
