@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS usage_records (
     input_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
     cost_usd REAL,
+    saved_cost_usd REAL,
     latency_ms REAL NOT NULL,
     ttft_ms REAL,
     cache_hit INTEGER NOT NULL CHECK (cache_hit IN (0, 1)),
@@ -40,12 +41,13 @@ INSERT INTO usage_records (
     input_tokens,
     output_tokens,
     cost_usd,
+    saved_cost_usd,
     latency_ms,
     ttft_ms,
     cache_hit,
     estimated,
     created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -84,6 +86,16 @@ class MeteringStore:
             with closing(self._connect()) as connection:
                 connection.execute("PRAGMA journal_mode=WAL")
                 connection.executescript(SCHEMA)
+                columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(usage_records)"
+                    )
+                }
+                if "saved_cost_usd" not in columns:
+                    connection.execute(
+                        "ALTER TABLE usage_records ADD COLUMN saved_cost_usd REAL"
+                    )
                 connection.commit()
             self._initialized = True
 
@@ -101,6 +113,7 @@ class MeteringStore:
                     record.input_tokens,
                     record.output_tokens,
                     record.cost_usd,
+                    record.saved_cost_usd,
                     record.latency_ms,
                     record.ttft_ms,
                     int(record.cache_hit),

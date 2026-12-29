@@ -16,7 +16,39 @@ class MeteringService:
         self._store = store
         self._pricing = dict(pricing or {})
 
+    def estimate_saved_cost_usd(
+        self,
+        *,
+        upstream_model: str,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> float | None:
+        pricing = self._pricing.get(upstream_model)
+        if pricing is None:
+            return None
+        return calculate_cost_usd(
+            pricing,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+
     def finalize_record(self, record: UsageRecord) -> UsageRecord:
+        if record.cache_hit:
+            saved_cost_usd = record.saved_cost_usd
+            if saved_cost_usd is None:
+                saved_cost_usd = self.estimate_saved_cost_usd(
+                    upstream_model=record.upstream_model,
+                    input_tokens=record.input_tokens,
+                    output_tokens=record.output_tokens,
+                )
+            updates: dict[str, object] = {
+                "cost_usd": 0.0,
+                "saved_cost_usd": saved_cost_usd,
+            }
+            if saved_cost_usd is None:
+                updates["estimated"] = True
+            return record.model_copy(update=updates)
+
         pricing = self._pricing.get(record.upstream_model)
         if pricing is None:
             return record.model_copy(

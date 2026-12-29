@@ -25,6 +25,10 @@ class GatewaySettings(BaseModel):
         ),
         min_length=1,
     )
+    rate_limit_capacity: int = Field(default=60, ge=1)
+    rate_limit_refill_per_second: float = Field(default=1.0, gt=0)
+    monthly_token_quota: int = Field(default=1_000_000, ge=0)
+    cache_max_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
 
 
 def _parse_model_pricing(raw: str | None) -> dict[str, ModelPricing]:
@@ -90,4 +94,16 @@ def load_gateway_settings(
         read_timeout_seconds=float(source.get("GATEWAY_READ_TIMEOUT_SECONDS", "60")),
         model_pricing=_parse_model_pricing(source.get("GATEWAY_MODEL_PRICING")),
         metering_db_path=source.get("GATEWAY_METERING_DB_PATH", "data/metering.db"),
+        rate_limit_capacity=int(
+            source.get("GATEWAY_RATE_LIMIT_CAPACITY", "60")
+        ),
+        rate_limit_refill_per_second=float(
+            source.get("GATEWAY_RATE_LIMIT_REFILL_PER_SECOND", "1")
+        ),
+        monthly_token_quota=int(
+            source.get("GATEWAY_MONTHLY_TOKEN_QUOTA", "1000000")
+        ),
+        cache_max_temperature=float(
+            source.get("GATEWAY_CACHE_MAX_TEMPERATURE", "0.2")
+        ),
     )
