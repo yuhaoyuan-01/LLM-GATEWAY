@@ -1,8 +1,13 @@
 import asyncio
+import atexit
 import json
+import shutil
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,8 +15,12 @@ from fastapi.testclient import TestClient
 from app.core.config import GatewaySettings, load_gateway_settings
 from app.core.models import ChatRequest
 from app.main import create_app
+from app.metering.pricing import ModelPricing
 from app.providers.base import ProviderConfig
 from app.providers.openai_compatible import OpenAICompatibleProvider, ProviderChain
+
+_TEST_METERING_DIR = Path(tempfile.mkdtemp(prefix="llm-gateway-tests-"))
+atexit.register(shutil.rmtree, _TEST_METERING_DIR, ignore_errors=True)
 
 Responder = Callable[[BaseHTTPRequestHandler, dict[str, Any] | None], None]
 
@@ -234,7 +243,12 @@ def candidate(upstream: MockUpstream) -> ProviderConfig:
     )
 
 
-def make_app(monkeypatch: pytest.MonkeyPatch, *upstreams: MockUpstream):
+def make_app(
+    monkeypatch: pytest.MonkeyPatch,
+    *upstreams: MockUpstream,
+    model_pricing: dict[str, ModelPricing] | None = None,
+    metering_db_path: str | Path | None = None,
+):
     monkeypatch.setenv("TEST_UPSTREAM_API_KEY", "test-secret")
     candidates = [candidate(upstream) for upstream in upstreams]
     if len(candidates) == 1:
@@ -243,6 +257,11 @@ def make_app(monkeypatch: pytest.MonkeyPatch, *upstreams: MockUpstream):
         candidates=candidates,
         connect_timeout_seconds=2.0,
         read_timeout_seconds=5.0,
+        model_pricing=model_pricing or {},
+        metering_db_path=str(
+            metering_db_path
+            or (_TEST_METERING_DIR / f"{uuid4().hex}.db")
+        ),
     )
     return create_app(settings=settings)
 
@@ -491,3 +510,119 @@ def test_settings_can_override_candidates_with_json():
         "http://second.example",
     ]
     assert settings.candidates[1].api_key_env == "SECOND_KEY"
+
+
+def test_settings_parse_model_pricing_and_metering_db_path():
+    pricing = json.dumps(
+        {
+            "qwen-plus": {
+                "input_usd_per_million_tokens": 0.4,
+                "output_usd_per_million_tokens": 1.2,
+            }
+        }
+    )
+
+    settings = load_gateway_settings(
+        env={
+            "GATEWAY_MODEL_PRICING": pricing,
+            "GATEWAY_METERING_DB_PATH": "tmp/metering.db",
+        }
+    )
+
+    assert settings.metering_db_path == "tmp/metering.db"
+    assert settings.model_pricing["qwen-plus"].input_usd_per_million_tokens == 0.4
+    assert settings.model_pricing["qwen-plus"].output_usd_per_million_tokens == 1.2
+
+
+def test_non_streaming_call_is_recorded_and_summary_returns_totals(
+    start_upstream, monkeypatch, tmp_path
+):
+    upstream = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        upstream,
+        model_pricing={
+            "upstream-model": ModelPricing(
+                input_usd_per_million_tokens=0.5,
+                output_usd_per_million_tokens=1.5,
+            )
+        },
+        metering_db_path=tmp_path / "metering.db",
+    )
+    payload = chat_payload()
+    payload["metadata"] = {"tenant_id": "tenant-1"}
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+        assert response.status_code == 200
+
+        summary_response = client.get(
+            "/v1/metering/summary",
+            params={
+                "tenant_id": "tenant-1",
+                "logical_model": "logical-model",
+            },
+        )
+        assert summary_response.status_code == 200
+        summary = summary_response.json()
+        assert summary["total_requests"] == 1
+        assert summary["total_input_tokens"] == 11
+        assert summary["total_output_tokens"] == 7
+        assert summary["cache_hit_count"] == 0
+        assert summary["total_cost_usd"] == pytest.approx(0.000016)
+
+        empty_summary = client.get(
+            "/v1/metering/summary",
+            params={"tenant_id": "missing-tenant"},
+        )
+        assert empty_summary.status_code == 200
+        assert empty_summary.json() == {
+            "total_requests": 0,
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "total_cost_usd": 0.0,
+            "cache_hit_count": 0,
+        }
+
+
+def test_streaming_call_is_recorded_after_stream_ends(
+    start_upstream, monkeypatch, tmp_path
+):
+    upstream = start_upstream(
+        sse_responder(stream_chunks(("Hello",), include_usage=True))
+    )
+    app = make_app(
+        monkeypatch,
+        upstream,
+        model_pricing={
+            "upstream-model": ModelPricing(
+                input_usd_per_million_tokens=1.0,
+                output_usd_per_million_tokens=2.0,
+            )
+        },
+        metering_db_path=tmp_path / "metering.db",
+    )
+    payload = chat_payload(stream=True)
+    payload["metadata"] = {"tenant_id": "tenant-1"}
+
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json=payload,
+        ) as response:
+            assert response.status_code == 200
+            body = "".join(response.iter_text())
+        assert extract_stream_tokens(body) == ["Hello"]
+
+        summary = client.get(
+            "/v1/metering/summary",
+            params={
+                "tenant_id": "tenant-1",
+                "logical_model": "logical-model",
+            },
+        ).json()
+        assert summary["total_requests"] == 1
+        assert summary["total_input_tokens"] == 9
+        assert summary["total_output_tokens"] == 2
+        assert summary["total_cost_usd"] == pytest.approx(0.000013)

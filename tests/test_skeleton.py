@@ -79,7 +79,7 @@ def test_mock_provider_returns_chat_response():
     assert first.usage.estimated is True
 
     record = provider.build_usage_record(request, first)
-    assert record.cost_usd == 0.0
+    assert record.cost_usd is None
     assert record.provider == "mock"
     assert record.tenant_id == "tenant-1"
     assert record.estimated is True

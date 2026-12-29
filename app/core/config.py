@@ -4,6 +4,7 @@ import os
 
 from pydantic import BaseModel, Field
 
+from app.metering.pricing import ModelPricing
 from app.providers.base import ProviderConfig
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
@@ -17,6 +18,29 @@ class GatewaySettings(BaseModel):
     candidates: list[ProviderConfig] = Field(..., min_length=2)
     connect_timeout_seconds: float = Field(default=5.0, gt=0)
     read_timeout_seconds: float = Field(default=60.0, gt=0)
+    model_pricing: dict[str, ModelPricing] = Field(default_factory=dict)
+    metering_db_path: str = Field(
+        default_factory=lambda: os.environ.get(
+            "GATEWAY_METERING_DB_PATH", "data/metering.db"
+        ),
+        min_length=1,
+    )
+
+
+def _parse_model_pricing(raw: str | None) -> dict[str, ModelPricing]:
+    if raw is None or not raw.strip():
+        return {}
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError(
+            "GATEWAY_MODEL_PRICING must be a JSON object keyed by upstream model"
+        )
+    pricing: dict[str, ModelPricing] = {}
+    for model, raw_price in value.items():
+        if not isinstance(model, str) or not model:
+            raise ValueError("GATEWAY_MODEL_PRICING keys must be non-empty strings")
+        pricing[model] = ModelPricing.model_validate(raw_price)
+    return pricing
 
 
 def _parse_model_map(raw: str | None) -> dict[str, str]:
@@ -64,4 +88,6 @@ def load_gateway_settings(
             source.get("GATEWAY_CONNECT_TIMEOUT_SECONDS", "5")
         ),
         read_timeout_seconds=float(source.get("GATEWAY_READ_TIMEOUT_SECONDS", "60")),
+        model_pricing=_parse_model_pricing(source.get("GATEWAY_MODEL_PRICING")),
+        metering_db_path=source.get("GATEWAY_METERING_DB_PATH", "data/metering.db"),
     )
