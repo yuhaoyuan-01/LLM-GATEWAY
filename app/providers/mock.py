@@ -100,7 +100,7 @@ class MockProvider(Provider):
             upstream_model=response.model,
             input_tokens=response.usage.input_tokens,
             output_tokens=response.usage.output_tokens,
-            cost_usd=0.0,
+            cost_usd=None,
             latency_ms=latency_ms,
             ttft_ms=ttft_ms,
             cache_hit=cache_hit,

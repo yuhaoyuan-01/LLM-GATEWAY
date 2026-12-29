@@ -359,7 +359,7 @@ class OpenAICompatibleProvider(Provider):
                 upstream_model=reported_model,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                cost_usd=0.0,
+                cost_usd=None,
                 latency_ms=latency_ms,
                 ttft_ms=ttft_ms,
                 cache_hit=False,
@@ -374,11 +374,14 @@ class ProviderChain:
             raise ValueError("ProviderChain requires at least two candidates")
         self._providers = tuple(providers)
 
-    async def complete(self, request: ChatRequest) -> ChatResponse:
+    async def complete_with_provider(
+        self, request: ChatRequest
+    ) -> tuple[ChatResponse, Provider]:
         last_error: ProviderCallError | None = None
         for provider in self._providers:
             try:
-                return await provider.complete(request)
+                response = await provider.complete(request)
+                return response, provider
             except ProviderCallError as exc:
                 if not exc.fallbackable:
                     raise
@@ -390,6 +393,10 @@ class ProviderChain:
             code="all_candidates_failed",
             status_code=502,
         )
+
+    async def complete(self, request: ChatRequest) -> ChatResponse:
+        response, _ = await self.complete_with_provider(request)
+        return response
 
     async def stream_complete(
         self, request: ChatRequest

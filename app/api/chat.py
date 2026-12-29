@@ -1,10 +1,14 @@
+import asyncio
 from collections.abc import AsyncIterator
+import time
+from uuid import uuid4
 
 from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.core.errors import ErrorDetail, ErrorResponse
-from app.core.models import ChatRequest, ChatResponse
+from app.core.models import ChatRequest, ChatResponse, UsageRecord
+from app.metering.service import MeteringService
 from app.providers.base import ProviderCallError, StreamEvent
 from app.providers.openai_compatible import ProviderChain
 
@@ -65,12 +69,31 @@ async def create_chat_completion(
     http_request: Request,
 ) -> ChatResponse | JSONResponse | StreamingResponse:
     chain: ProviderChain = http_request.app.state.provider_chain
+    metering: MeteringService = http_request.app.state.metering
 
     if not request.stream:
+        started_at = time.perf_counter()
         try:
-            return await chain.complete(request)
+            response, provider = await chain.complete_with_provider(request)
         except ProviderCallError as error:
             return _error_response(error)
+        latency_ms = (time.perf_counter() - started_at) * 1000
+        record = UsageRecord(
+            request_id=response.id or uuid4().hex,
+            tenant_id=str(request.metadata.get("tenant_id", "")),
+            logical_model=request.model,
+            provider=getattr(provider, "provider_name", type(provider).__name__),
+            upstream_model=response.model,
+            input_tokens=response.usage.input_tokens,
+            output_tokens=response.usage.output_tokens,
+            cost_usd=None,
+            latency_ms=latency_ms,
+            ttft_ms=None,
+            cache_hit=False,
+            estimated=response.usage.estimated,
+        )
+        await asyncio.to_thread(metering.write_record, record)
+        return response
 
     iterator = chain.stream_complete(request)
     prefetched: list[StreamEvent] = []
@@ -92,13 +115,20 @@ async def create_chat_completion(
         return _error_response(error)
 
     async def event_stream() -> AsyncIterator[str]:
+        usage_record: UsageRecord | None = None
         try:
             for event in prefetched:
+                if event.usage_record is not None:
+                    usage_record = event.usage_record
                 if event.sse_data is not None:
                     yield event.sse_data
             async for event in iterator:
+                if event.usage_record is not None:
+                    usage_record = event.usage_record
                 if event.sse_data is not None:
                     yield event.sse_data
+            if usage_record is not None:
+                await asyncio.to_thread(metering.write_record, usage_record)
         except ProviderCallError as error:
             yield _sse_error(error)
         finally:
