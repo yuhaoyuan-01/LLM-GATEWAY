@@ -1,7 +1,9 @@
 import asyncio
 import atexit
+from datetime import datetime, timezone
 import json
 import shutil
+import sqlite3
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +15,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import GatewaySettings, load_gateway_settings
-from app.core.models import ChatRequest
+from app.core.models import ChatRequest, UsageRecord
+from app.limiting.quota import MonthlyQuotaChecker
+from app.limiting.rate_limit import InMemoryTokenBucket
+from app.limiting.service import TenantRequestLimiter
 from app.main import create_app
 from app.metering.pricing import ModelPricing
 from app.providers.base import ProviderConfig
@@ -248,6 +253,10 @@ def make_app(
     *upstreams: MockUpstream,
     model_pricing: dict[str, ModelPricing] | None = None,
     metering_db_path: str | Path | None = None,
+    rate_limit_capacity: int = 60,
+    rate_limit_refill_per_second: float = 1.0,
+    monthly_token_quota: int = 1_000_000,
+    cache_max_temperature: float = 0.2,
 ):
     monkeypatch.setenv("TEST_UPSTREAM_API_KEY", "test-secret")
     candidates = [candidate(upstream) for upstream in upstreams]
@@ -262,6 +271,10 @@ def make_app(
             metering_db_path
             or (_TEST_METERING_DIR / f"{uuid4().hex}.db")
         ),
+        rate_limit_capacity=rate_limit_capacity,
+        rate_limit_refill_per_second=rate_limit_refill_per_second,
+        monthly_token_quota=monthly_token_quota,
+        cache_max_temperature=cache_max_temperature,
     )
     return create_app(settings=settings)
 
@@ -626,3 +639,166 @@ def test_streaming_call_is_recorded_after_stream_ends(
         assert summary["total_input_tokens"] == 9
         assert summary["total_output_tokens"] == 2
         assert summary["total_cost_usd"] == pytest.approx(0.000013)
+
+
+def test_rate_limit_exhaustion_returns_429_with_retry_after(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        upstream,
+        metering_db_path=tmp_path / "metering.db",
+        monthly_token_quota=1000,
+    )
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    app.state.limiter = TenantRequestLimiter(
+        rate_limiter=InMemoryTokenBucket(
+            capacity=1,
+            refill_rate_per_second=2.0,
+            clock=lambda: 50.0,
+        ),
+        quota_checker=MonthlyQuotaChecker(
+            metering=app.state.metering,
+            monthly_token_limit=1000,
+            clock=lambda: now,
+        ),
+    )
+    payload = chat_payload()
+    payload["metadata"] = {"tenant_id": "tenant-1"}
+
+    with TestClient(app) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        second = client.post("/v1/chat/completions", json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    body = second.json()
+    assert body["error"]["code"] == "request_rate_limit_exceeded"
+    assert body["limit_type"] == "request_rate"
+    assert body["retry_after_seconds"] == pytest.approx(0.5)
+    assert body["remaining_quota"] == 0
+    assert second.headers["retry-after"] == "1"
+    assert len(upstream.requests) == 1
+
+
+def test_monthly_quota_exhaustion_returns_429_and_skips_upstream(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        upstream,
+        metering_db_path=tmp_path / "metering.db",
+        monthly_token_quota=10,
+    )
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    app.state.metering.write_record(
+        UsageRecord(
+            request_id="seed",
+            tenant_id="tenant-1",
+            logical_model="logical-model",
+            provider="seed",
+            upstream_model="upstream-model",
+            input_tokens=6,
+            output_tokens=4,
+            latency_ms=1.0,
+            created_at=datetime(
+                2026,
+                12,
+                15,
+                8,
+                0,
+                tzinfo=timezone.utc,
+            ),
+        )
+    )
+    app.state.limiter = TenantRequestLimiter(
+        rate_limiter=InMemoryTokenBucket(
+            capacity=10,
+            refill_rate_per_second=1.0,
+            clock=lambda: 50.0,
+        ),
+        quota_checker=MonthlyQuotaChecker(
+            metering=app.state.metering,
+            monthly_token_limit=10,
+            clock=lambda: now,
+        ),
+    )
+    payload = chat_payload()
+    payload["metadata"] = {"tenant_id": "tenant-1"}
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 429
+    body = response.json()
+    assert body["error"]["code"] == "monthly_token_quota_exceeded"
+    assert body["limit_type"] == "monthly_tokens"
+    assert body["remaining_quota"] == 0
+    expected_retry = (
+        datetime(2027, 1, 1, tzinfo=timezone.utc) - now
+    ).total_seconds()
+    assert body["retry_after_seconds"] == pytest.approx(expected_retry)
+    assert response.headers["retry-after"] == "1425600"
+    assert upstream.requests == []
+
+
+def test_request_under_limits_is_allowed_for_another_tenant(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        upstream,
+        metering_db_path=tmp_path / "metering.db",
+        monthly_token_quota=100,
+    )
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    app.state.metering.write_record(
+        UsageRecord(
+            request_id="other-tenant-seed",
+            tenant_id="other-tenant",
+            logical_model="logical-model",
+            provider="seed",
+            upstream_model="upstream-model",
+            input_tokens=60,
+            output_tokens=50,
+            latency_ms=1.0,
+            created_at=datetime(
+                2026,
+                12,
+                15,
+                8,
+                0,
+                tzinfo=timezone.utc,
+            ),
+        )
+    )
+    app.state.limiter = TenantRequestLimiter(
+        rate_limiter=InMemoryTokenBucket(
+            capacity=2,
+            refill_rate_per_second=1.0,
+            clock=lambda: 50.0,
+        ),
+        quota_checker=MonthlyQuotaChecker(
+            metering=app.state.metering,
+            monthly_token_limit=100,
+            clock=lambda: now,
+        ),
+    )
+    payload = chat_payload()
+    payload["metadata"] = {"tenant_id": "tenant-under-limit"}
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["usage"]["input_tokens"] == 11
+    assert len(upstream.requests) == 1

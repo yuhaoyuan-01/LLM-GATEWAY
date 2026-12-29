@@ -46,6 +46,7 @@ class UsageRecord(BaseModel):
     input_tokens: int = Field(..., ge=0)
     output_tokens: int = Field(..., ge=0)
     cost_usd: float | None = Field(default=None, ge=0.0)
+    saved_cost_usd: float | None = Field(default=None, ge=0.0)
     latency_ms: float = Field(..., ge=0.0)
     ttft_ms: float | None = Field(default=None, ge=0.0)
     cache_hit: bool = False

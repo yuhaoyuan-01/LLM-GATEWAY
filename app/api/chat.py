@@ -3,11 +3,13 @@ from collections.abc import AsyncIterator
 import time
 from uuid import uuid4
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from app.cache import CacheEntry, ExactResponseCache
 from app.core.errors import ErrorDetail, ErrorResponse
 from app.core.models import ChatRequest, ChatResponse, UsageRecord
+from app.limiting.dependencies import enforce_tenant_limits, extract_tenant_id
 from app.metering.service import MeteringService
 from app.providers.base import ProviderCallError, StreamEvent
 from app.providers.openai_compatible import ProviderChain
@@ -56,13 +58,14 @@ def _sse_error(error: ProviderCallError) -> str:
         },
         status.HTTP_429_TOO_MANY_REQUESTS: {
             "model": ErrorResponse,
-            "description": "All upstream candidates are rate limited",
+            "description": "Tenant request rate limit or monthly token quota exceeded",
         },
         status.HTTP_502_BAD_GATEWAY: {
             "model": ErrorResponse,
             "description": "All upstream candidates failed",
         },
     },
+    dependencies=[Depends(enforce_tenant_limits)],
 )
 async def create_chat_completion(
     request: ChatRequest,
@@ -70,19 +73,43 @@ async def create_chat_completion(
 ) -> ChatResponse | JSONResponse | StreamingResponse:
     chain: ProviderChain = http_request.app.state.provider_chain
     metering: MeteringService = http_request.app.state.metering
+    cache: ExactResponseCache = http_request.app.state.cache
+    tenant_id = extract_tenant_id(request)
 
     if not request.stream:
         started_at = time.perf_counter()
+        cache_key = cache.key_for(request, tenant_id)
+        cache_entry = cache.get(cache_key) if cache_key is not None else None
+        if cache_entry is not None:
+            latency_ms = (time.perf_counter() - started_at) * 1000
+            record = UsageRecord(
+                request_id=cache_entry.response.id or uuid4().hex,
+                tenant_id=tenant_id,
+                logical_model=request.model,
+                provider=cache_entry.provider,
+                upstream_model=cache_entry.response.model,
+                input_tokens=cache_entry.response.usage.input_tokens,
+                output_tokens=cache_entry.response.usage.output_tokens,
+                cost_usd=0.0,
+                latency_ms=latency_ms,
+                ttft_ms=None,
+                cache_hit=True,
+                estimated=cache_entry.response.usage.estimated,
+            )
+            await asyncio.to_thread(metering.write_record, record)
+            return cache_entry.response
+
         try:
             response, provider = await chain.complete_with_provider(request)
         except ProviderCallError as error:
             return _error_response(error)
         latency_ms = (time.perf_counter() - started_at) * 1000
+        provider_name = getattr(provider, "provider_name", type(provider).__name__)
         record = UsageRecord(
             request_id=response.id or uuid4().hex,
-            tenant_id=str(request.metadata.get("tenant_id", "")),
+            tenant_id=tenant_id,
             logical_model=request.model,
-            provider=getattr(provider, "provider_name", type(provider).__name__),
+            provider=provider_name,
             upstream_model=response.model,
             input_tokens=response.usage.input_tokens,
             output_tokens=response.usage.output_tokens,
@@ -93,6 +120,11 @@ async def create_chat_completion(
             estimated=response.usage.estimated,
         )
         await asyncio.to_thread(metering.write_record, record)
+        if cache_key is not None:
+            cache.set(
+                cache_key,
+                CacheEntry(response=response, provider=provider_name),
+            )
         return response
 
     iterator = chain.stream_complete(request)

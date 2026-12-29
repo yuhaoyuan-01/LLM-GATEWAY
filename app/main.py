@@ -2,7 +2,12 @@ from fastapi import FastAPI
 
 from app.api.chat import router as chat_router
 from app.api.metering import router as metering_router
+from app.cache import ExactResponseCache
 from app.core.config import GatewaySettings, load_gateway_settings
+from app.limiting.dependencies import tenant_limit_exceeded_handler
+from app.limiting.quota import MonthlyQuotaChecker
+from app.limiting.rate_limit import InMemoryTokenBucket
+from app.limiting.service import TenantLimitExceeded, TenantRequestLimiter
 from app.metering.service import MeteringService
 from app.metering.store import MeteringStore
 from app.providers.openai_compatible import OpenAICompatibleProvider, ProviderChain
@@ -22,11 +27,31 @@ def build_provider_chain(settings: GatewaySettings) -> ProviderChain:
 
 def create_app(settings: GatewaySettings | None = None) -> FastAPI:
     gateway_settings = settings or load_gateway_settings()
-    application = FastAPI(title="LLM Inference Gateway", version="0.3.0")
+    application = FastAPI(title="LLM Inference Gateway", version="0.5.0")
     application.state.provider_chain = build_provider_chain(gateway_settings)
-    application.state.metering = MeteringService(
+    application.state.cache = ExactResponseCache(
+        max_temperature=gateway_settings.cache_max_temperature
+    )
+    metering = MeteringService(
         store=MeteringStore(gateway_settings.metering_db_path),
         pricing=gateway_settings.model_pricing,
+    )
+    application.state.metering = metering
+    application.state.limiter = TenantRequestLimiter(
+        rate_limiter=InMemoryTokenBucket(
+            capacity=gateway_settings.rate_limit_capacity,
+            refill_rate_per_second=(
+                gateway_settings.rate_limit_refill_per_second
+            ),
+        ),
+        quota_checker=MonthlyQuotaChecker(
+            metering=metering,
+            monthly_token_limit=gateway_settings.monthly_token_quota,
+        ),
+    )
+    application.add_exception_handler(
+        TenantLimitExceeded,
+        tenant_limit_exceeded_handler,
     )
     application.include_router(chat_router)
     application.include_router(metering_router)
