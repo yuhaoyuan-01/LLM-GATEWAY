@@ -13,6 +13,8 @@ from app.limiting.dependencies import enforce_tenant_limits, extract_tenant_id
 from app.metering.service import MeteringService
 from app.providers.base import ProviderCallError, StreamEvent
 from app.providers.openai_compatible import ProviderChain
+from app.routing import NoRouteAvailable, RoutingEngine
+from app.tracing import RequestTrace, TraceLimiting, TraceStore
 
 router = APIRouter(prefix="/v1", tags=["chat"])
 
@@ -43,6 +45,32 @@ def _sse_error(error: ProviderCallError) -> str:
     return f"data: {_error_payload(error).model_dump_json()}\n\n"
 
 
+def _routing_error_response(error: NoRouteAvailable) -> JSONResponse:
+    return JSONResponse(
+        status_code=error.status_code,
+        content=ErrorResponse(
+            error=ErrorDetail(
+                code=error.code,
+                message=error.message,
+                type="routing_error",
+            )
+        ).model_dump(),
+    )
+
+
+def _trace_limiting(http_request: Request) -> TraceLimiting:
+    decision = getattr(http_request.state, "limit_decision", None)
+    if decision is None:
+        return TraceLimiting(allowed=True)
+    return TraceLimiting(
+        allowed=decision.allowed,
+        limit_type=decision.limit_type,
+        retry_after_seconds=decision.retry_after_seconds,
+        remaining_quota=decision.remaining_quota,
+        rate_limit_remaining_tokens=decision.rate_limit_remaining_tokens,
+    )
+
+
 @router.post(
     "/chat/completions",
     response_model=ChatResponse,
@@ -64,6 +92,10 @@ def _sse_error(error: ProviderCallError) -> str:
             "model": ErrorResponse,
             "description": "All upstream candidates failed",
         },
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "model": ErrorResponse,
+            "description": "No upstream candidate satisfies routing constraints",
+        },
     },
     dependencies=[Depends(enforce_tenant_limits)],
 )
@@ -74,7 +106,10 @@ async def create_chat_completion(
     chain: ProviderChain = http_request.app.state.provider_chain
     metering: MeteringService = http_request.app.state.metering
     cache: ExactResponseCache = http_request.app.state.cache
+    routing: RoutingEngine = http_request.app.state.routing
+    trace_store: TraceStore = http_request.app.state.trace_store
     tenant_id = extract_tenant_id(request)
+    limiting = _trace_limiting(http_request)
 
     if not request.stream:
         started_at = time.perf_counter()
@@ -96,11 +131,37 @@ async def create_chat_completion(
                 cache_hit=True,
                 estimated=cache_entry.response.usage.estimated,
             )
-            await asyncio.to_thread(metering.write_record, record)
+            finalized = await asyncio.to_thread(metering.write_record, record)
+            trace = RequestTrace(
+                request_id=finalized.request_id,
+                tenant_id=tenant_id,
+                logical_model=request.model,
+                cache_hit=True,
+                limiting=limiting,
+                routing=None,
+                actual_provider=cache_entry.provider,
+                fallback_triggered=False,
+                attempted_providers=[],
+                usage_record=finalized,
+            )
+            await asyncio.to_thread(trace_store.save, trace)
             return cache_entry.response
 
         try:
-            response, provider = await chain.complete_with_provider(request)
+            decision = routing.route(request)
+        except NoRouteAvailable as error:
+            return _routing_error_response(error)
+        ordered_providers = [
+            chain.providers[candidate.provider_index]
+            for candidate in decision.candidates
+        ]
+        attempt_log: list[str] = []
+        try:
+            response, provider = await chain.complete_with_provider(
+                request,
+                providers=ordered_providers,
+                attempt_log=attempt_log,
+            )
         except ProviderCallError as error:
             return _error_response(error)
         latency_ms = (time.perf_counter() - started_at) * 1000
@@ -115,19 +176,46 @@ async def create_chat_completion(
             output_tokens=response.usage.output_tokens,
             cost_usd=None,
             latency_ms=latency_ms,
+            routing_latency_ms=decision.routing_latency_ms,
             ttft_ms=None,
             cache_hit=False,
             estimated=response.usage.estimated,
         )
-        await asyncio.to_thread(metering.write_record, record)
+        finalized = await asyncio.to_thread(metering.write_record, record)
         if cache_key is not None:
             cache.set(
                 cache_key,
                 CacheEntry(response=response, provider=provider_name),
             )
+        trace = RequestTrace(
+            request_id=finalized.request_id,
+            tenant_id=tenant_id,
+            logical_model=request.model,
+            cache_hit=False,
+            limiting=limiting,
+            routing=decision,
+            actual_provider=provider_name,
+            fallback_triggered=len(attempt_log) > 1,
+            attempted_providers=list(attempt_log),
+            usage_record=finalized,
+        )
+        await asyncio.to_thread(trace_store.save, trace)
         return response
 
-    iterator = chain.stream_complete(request)
+    try:
+        decision = routing.route(request)
+    except NoRouteAvailable as error:
+        return _routing_error_response(error)
+    ordered_providers = [
+        chain.providers[candidate.provider_index]
+        for candidate in decision.candidates
+    ]
+    attempt_log: list[str] = []
+    iterator = chain.stream_complete(
+        request,
+        providers=ordered_providers,
+        attempt_log=attempt_log,
+    )
     prefetched: list[StreamEvent] = []
     try:
         while True:
@@ -160,7 +248,28 @@ async def create_chat_completion(
                 if event.sse_data is not None:
                     yield event.sse_data
             if usage_record is not None:
-                await asyncio.to_thread(metering.write_record, usage_record)
+                usage_record = usage_record.model_copy(
+                    update={
+                        "routing_latency_ms": decision.routing_latency_ms,
+                    }
+                )
+                finalized = await asyncio.to_thread(
+                    metering.write_record,
+                    usage_record,
+                )
+                trace = RequestTrace(
+                    request_id=finalized.request_id,
+                    tenant_id=tenant_id,
+                    logical_model=request.model,
+                    cache_hit=False,
+                    limiting=limiting,
+                    routing=decision,
+                    actual_provider=finalized.provider,
+                    fallback_triggered=len(attempt_log) > 1,
+                    attempted_providers=list(attempt_log),
+                    usage_record=finalized,
+                )
+                await asyncio.to_thread(trace_store.save, trace)
         except ProviderCallError as error:
             yield _sse_error(error)
         finally:

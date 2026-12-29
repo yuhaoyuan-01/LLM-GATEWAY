@@ -177,6 +177,3 @@ def test_cache_max_temperature_setting_defaults_and_env(monkeypatch):
     assert settings.cache_max_temperature == 0.2
     custom = load_gateway_settings(env={"GATEWAY_CACHE_MAX_TEMPERATURE": "0.35"})
     assert custom.cache_max_temperature == 0.35
-
-
-import pytest  # noqa: E402

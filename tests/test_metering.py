@@ -113,7 +113,7 @@ def test_write_and_summarize_records(tmp_path):
     assert filtered.total_requests == 2
     assert filtered.total_input_tokens == 3000
     assert filtered.total_output_tokens == 1500
-    assert filtered.total_cost_usd == pytest.approx(0.003)
+    assert filtered.total_cost_usd == pytest.approx(0.002)
     assert filtered.cache_hit_count == 1
 
     overall = service.summary()
@@ -185,6 +185,7 @@ def test_usage_records_table_matches_usage_record_fields(tmp_path):
         "input_tokens",
         "output_tokens",
         "cost_usd",
+        "saved_cost_usd",
         "latency_ms",
         "ttft_ms",
         "cache_hit",

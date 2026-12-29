@@ -2,6 +2,7 @@ from collections.abc import Mapping
 from datetime import datetime
 
 from app.core.models import UsageRecord
+from app.metering.latency import LatencyTracker
 from app.metering.models import MeteringSummary
 from app.metering.pricing import ModelPricing, calculate_cost_usd
 from app.metering.store import MeteringStore
@@ -12,9 +13,17 @@ class MeteringService:
         self,
         store: MeteringStore,
         pricing: Mapping[str, ModelPricing] | None = None,
+        latency_tracker: LatencyTracker | None = None,
     ) -> None:
         self._store = store
         self._pricing = dict(pricing or {})
+        self._latency_tracker = latency_tracker or LatencyTracker()
+        for provider, upstream_model, latency_ms in self._store.latency_samples():
+            self._latency_tracker.observe(provider, upstream_model, latency_ms)
+
+    @property
+    def latency_tracker(self) -> LatencyTracker:
+        return self._latency_tracker
 
     def estimate_saved_cost_usd(
         self,
@@ -64,6 +73,12 @@ class MeteringService:
     def write_record(self, record: UsageRecord) -> UsageRecord:
         finalized = self.finalize_record(record)
         self._store.insert(finalized)
+        if not finalized.cache_hit:
+            self._latency_tracker.observe(
+                finalized.provider,
+                finalized.upstream_model,
+                finalized.latency_ms,
+            )
         return finalized
 
     def summary(

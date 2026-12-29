@@ -8,7 +8,18 @@ from pydantic import BaseModel, Field, field_validator
 from app.core.models import ChatRequest, ChatResponse, UsageRecord
 
 
+class ModelCapabilities(BaseModel):
+    context_window_tokens: int = Field(default=64_000, ge=1)
+    supports_tools: bool = False
+    supports_json: bool = False
+
+
 class ProviderConfig(BaseModel):
+    name: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Stable provider/candidate name used by health and routing",
+    )
     base_url: str = Field(..., min_length=1)
     api_key_env: str = Field(
         ...,
@@ -18,6 +29,10 @@ class ProviderConfig(BaseModel):
     upstream_model_map: dict[str, str] = Field(
         default_factory=dict,
         description="Mapping from logical model name to upstream model name",
+    )
+    capabilities: ModelCapabilities = Field(
+        default_factory=ModelCapabilities,
+        description="Model capabilities used by routing hard constraints",
     )
 
     @field_validator("api_key_env")
@@ -53,8 +68,12 @@ class ProviderCallError(Exception):
 
 
 class Provider(ABC):
+    provider_name = "provider"
+
     def __init__(self, config: ProviderConfig) -> None:
         self.config = config
+        if config.name:
+            self.provider_name = config.name
 
     @abstractmethod
     async def complete(self, request: ChatRequest) -> ChatResponse:

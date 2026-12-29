@@ -42,6 +42,9 @@ def build_exact_cache_key(
         "messages": normalize_messages(request.messages),
         "temperature": request.temperature,
         "max_tokens": request.max_tokens,
+        "tools": request.tools,
+        "tool_choice": request.tool_choice,
+        "response_format": request.response_format,
     }
     canonical = json.dumps(
         payload,
