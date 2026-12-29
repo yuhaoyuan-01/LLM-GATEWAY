@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, model_validator
 
 from app.providers.base import ModelCapabilities
+from app.providers.health import CircuitState
 
 
 class RoutingWeights(BaseModel):
@@ -30,6 +31,8 @@ class RouteCandidate(BaseModel):
     cost_score: float
     latency_score: float
     health_score: float
+    circuit_state: CircuitState = CircuitState.CLOSED
+    probe_required: bool = False
 
 
 class ExcludedCandidate(BaseModel):

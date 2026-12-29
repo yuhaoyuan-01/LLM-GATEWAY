@@ -1,4 +1,3 @@
-import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -28,7 +27,7 @@ def make_record(**overrides):
     return UsageRecord(**values)
 
 
-def make_service(tmp_path):
+def make_service(mysql_pool):
     pricing = {
         "qwen-plus": ModelPricing(
             input_usd_per_million_tokens=0.4,
@@ -36,7 +35,7 @@ def make_service(tmp_path):
         )
     }
     return MeteringService(
-        store=MeteringStore(tmp_path / "metering.db"),
+        store=MeteringStore(mysql_pool),
         pricing=pricing,
     )
 
@@ -52,8 +51,8 @@ def test_calculate_cost_usd_with_pricing():
     assert cost == pytest.approx(0.001)
 
 
-def test_finalize_record_without_pricing_marks_estimated(tmp_path):
-    service = make_service(tmp_path)
+def test_finalize_record_without_pricing_marks_estimated(mysql_pool):
+    service = make_service(mysql_pool)
     record = make_record(upstream_model="unpriced-model", cost_usd=0.0)
 
     finalized = service.finalize_record(record)
@@ -65,8 +64,8 @@ def test_finalize_record_without_pricing_marks_estimated(tmp_path):
     assert summary.total_cost_usd is None
 
 
-def test_finalize_record_with_pricing_sets_cost(tmp_path):
-    service = make_service(tmp_path)
+def test_finalize_record_with_pricing_sets_cost(mysql_pool):
+    service = make_service(mysql_pool)
     record = make_record(input_tokens=1000, output_tokens=500)
 
     finalized = service.finalize_record(record)
@@ -75,8 +74,8 @@ def test_finalize_record_with_pricing_sets_cost(tmp_path):
     assert finalized.estimated is False
 
 
-def test_write_and_summarize_records(tmp_path):
-    service = make_service(tmp_path)
+def test_write_and_summarize_records(mysql_pool):
+    service = make_service(mysql_pool)
     service.write_record(
         make_record(
             request_id="req-1",
@@ -131,8 +130,8 @@ def test_write_and_summarize_records(tmp_path):
     assert empty.cache_hit_count == 0
 
 
-def test_summary_time_range_is_inclusive_and_timezone_aware(tmp_path):
-    service = make_service(tmp_path)
+def test_summary_time_range_is_inclusive_and_timezone_aware(mysql_pool):
+    service = make_service(mysql_pool)
     first = datetime(2026, 12, 21, 0, 0, tzinfo=timezone.utc)
     second = datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc)
     third = datetime(2026, 12, 23, 0, 0, tzinfo=timezone.utc)
@@ -165,16 +164,19 @@ def test_summary_time_range_is_inclusive_and_timezone_aware(tmp_path):
     assert same_instant_other_timezone.total_input_tokens == 1
 
 
-def test_usage_records_table_matches_usage_record_fields(tmp_path):
-    db_path = tmp_path / "metering.db"
-    store = MeteringStore(db_path)
+def test_usage_records_table_matches_usage_record_fields(mysql_pool, mysql_query):
+    store = MeteringStore(mysql_pool)
     store.summary()
 
-    with sqlite3.connect(db_path) as connection:
-        columns = {
-            row[1]
-            for row in connection.execute("PRAGMA table_info(usage_records)")
-        }
+    rows = mysql_query(
+        """
+        SELECT COLUMN_NAME, DATA_TYPE
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'usage_records'
+        """
+    )
+    columns = {row["COLUMN_NAME"]: row["DATA_TYPE"] for row in rows}
 
     assert {
         "request_id",
@@ -187,8 +189,12 @@ def test_usage_records_table_matches_usage_record_fields(tmp_path):
         "cost_usd",
         "saved_cost_usd",
         "latency_ms",
+        "routing_latency_ms",
         "ttft_ms",
         "cache_hit",
         "estimated",
         "created_at",
-    } <= columns
+    } <= set(columns)
+    assert columns["cost_usd"] == "decimal"
+    assert columns["saved_cost_usd"] == "decimal"
+    assert columns["created_at"] == "datetime"

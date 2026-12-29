@@ -59,8 +59,8 @@ def test_token_bucket_exhaustion_is_per_tenant_and_reports_retry_after():
     assert refilled.allowed is True
 
 
-def test_monthly_quota_uses_current_month_and_tenant_aggregate(tmp_path):
-    service = MeteringService(store=MeteringStore(tmp_path / "metering.db"))
+def test_monthly_quota_uses_current_month_and_tenant_aggregate(mysql_pool):
+    service = MeteringService(store=MeteringStore(mysql_pool))
     service.write_record(
         make_usage_record(
             request_id="previous-month",
@@ -109,6 +109,7 @@ def test_monthly_quota_uses_current_month_and_tenant_aggregate(tmp_path):
 def test_settings_parse_limiting_parameters():
     settings = load_gateway_settings(
         env={
+            "GATEWAY_MYSQL_PASSWORD": "test-password",
             "GATEWAY_RATE_LIMIT_CAPACITY": "5",
             "GATEWAY_RATE_LIMIT_REFILL_PER_SECOND": "0.25",
             "GATEWAY_MONTHLY_TOKEN_QUOTA": "1234",

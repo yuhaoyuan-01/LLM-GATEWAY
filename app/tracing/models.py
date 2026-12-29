@@ -15,6 +15,11 @@ class TraceLimiting(BaseModel):
     rate_limit_remaining_tokens: int | None = None
 
 
+class TraceSkippedProvider(BaseModel):
+    provider: str
+    reason: str
+
+
 class RequestTrace(BaseModel):
     request_id: str
     tenant_id: str
@@ -25,6 +30,8 @@ class RequestTrace(BaseModel):
     actual_provider: str | None = None
     fallback_triggered: bool = False
     attempted_providers: list[str] = Field(default_factory=list)
+    skipped_providers: list[TraceSkippedProvider] = Field(default_factory=list)
+    half_open_probe_triggered: bool = False
     usage_record: UsageRecord
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc)

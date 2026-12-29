@@ -115,9 +115,9 @@ def test_exact_cache_skips_high_temperature_key():
     assert cache.key_for(make_request(temperature=0.7), "tenant-a") is None
 
 
-def test_cache_hit_finalize_sets_zero_cost_and_saved_cost(tmp_path):
+def test_cache_hit_finalize_sets_zero_cost_and_saved_cost(mysql_pool):
     service = MeteringService(
-        store=MeteringStore(tmp_path / "metering.db"),
+        store=MeteringStore(mysql_pool),
         pricing={
             "upstream-model": ModelPricing(
                 input_usd_per_million_tokens=0.5,
@@ -146,9 +146,9 @@ def test_cache_hit_finalize_sets_zero_cost_and_saved_cost(tmp_path):
     assert finalized.estimated is False
 
 
-def test_cache_hit_finalize_without_pricing_marks_saved_cost_unknown(tmp_path):
+def test_cache_hit_finalize_without_pricing_marks_saved_cost_unknown(mysql_pool):
     service = MeteringService(
-        store=MeteringStore(tmp_path / "metering.db"),
+        store=MeteringStore(mysql_pool),
         pricing={},
     )
     record = UsageRecord(
@@ -173,7 +173,10 @@ def test_cache_hit_finalize_without_pricing_marks_saved_cost_unknown(tmp_path):
 
 
 def test_cache_max_temperature_setting_defaults_and_env(monkeypatch):
-    settings = load_gateway_settings(env={})
+    env = {"GATEWAY_MYSQL_PASSWORD": "test-password"}
+    settings = load_gateway_settings(env=env)
     assert settings.cache_max_temperature == 0.2
-    custom = load_gateway_settings(env={"GATEWAY_CACHE_MAX_TEMPERATURE": "0.35"})
+    custom = load_gateway_settings(
+        env={**env, "GATEWAY_CACHE_MAX_TEMPERATURE": "0.35"}
+    )
     assert custom.cache_max_temperature == 0.35

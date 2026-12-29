@@ -49,8 +49,8 @@ def make_trace(request_id: str = "req-1") -> RequestTrace:
     )
 
 
-def test_trace_store_round_trips_metadata_only(tmp_path):
-    store = TraceStore(tmp_path / "traces.db")
+def test_trace_store_round_trips_metadata_only(mysql_pool):
+    store = TraceStore(mysql_pool)
     trace = make_trace()
 
     store.save(trace)
@@ -61,8 +61,8 @@ def test_trace_store_round_trips_metadata_only(tmp_path):
     assert store.get("missing") is None
 
 
-def test_trace_store_replaces_existing_trace_for_same_request(tmp_path):
-    store = TraceStore(tmp_path / "traces.db")
+def test_trace_store_replaces_existing_trace_for_same_request(mysql_pool):
+    store = TraceStore(mysql_pool)
     store.save(make_trace())
     updated = make_trace().model_copy(
         update={

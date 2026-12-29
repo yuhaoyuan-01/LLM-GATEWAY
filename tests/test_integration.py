@@ -1,15 +1,9 @@
 import asyncio
-import atexit
 from datetime import datetime, timezone
 import json
-import shutil
-import sqlite3
-import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any, Callable
-from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,9 +17,7 @@ from app.main import create_app
 from app.metering.pricing import ModelPricing
 from app.providers.base import ProviderConfig
 from app.providers.openai_compatible import OpenAICompatibleProvider, ProviderChain
-
-_TEST_METERING_DIR = Path(tempfile.mkdtemp(prefix="llm-gateway-tests-"))
-atexit.register(shutil.rmtree, _TEST_METERING_DIR, ignore_errors=True)
+from app.routing import RoutingWeights
 
 Responder = Callable[[BaseHTTPRequestHandler, dict[str, Any] | None], None]
 
@@ -252,12 +244,15 @@ def make_app(
     monkeypatch: pytest.MonkeyPatch,
     *upstreams: MockUpstream,
     model_pricing: dict[str, ModelPricing] | None = None,
-    metering_db_path: str | Path | None = None,
     rate_limit_capacity: int = 60,
     rate_limit_refill_per_second: float = 1.0,
     monthly_token_quota: int = 1_000_000,
     cache_max_temperature: float = 0.2,
+    circuit_failure_threshold: int = 5,
+    circuit_open_seconds: float = 30.0,
+    circuit_half_open_max_probes: int = 1,
     provider_names: tuple[str, ...] | None = None,
+    routing_weights: RoutingWeights | None = None,
 ):
     monkeypatch.setenv("TEST_UPSTREAM_API_KEY", "test-secret")
     candidates = [candidate(upstream) for upstream in upstreams]
@@ -275,14 +270,15 @@ def make_app(
         connect_timeout_seconds=2.0,
         read_timeout_seconds=5.0,
         model_pricing=model_pricing or {},
-        metering_db_path=str(
-            metering_db_path
-            or (_TEST_METERING_DIR / f"{uuid4().hex}.db")
-        ),
+        mysql=load_gateway_settings().mysql,
         rate_limit_capacity=rate_limit_capacity,
         rate_limit_refill_per_second=rate_limit_refill_per_second,
         monthly_token_quota=monthly_token_quota,
         cache_max_temperature=cache_max_temperature,
+        circuit_failure_threshold=circuit_failure_threshold,
+        circuit_open_seconds=circuit_open_seconds,
+        circuit_half_open_max_probes=circuit_half_open_max_probes,
+        routing_weights=routing_weights or RoutingWeights(),
     )
     return create_app(settings=settings)
 
@@ -499,7 +495,9 @@ def test_streaming_usage_is_exact_when_upstream_returns_usage(
 
 
 def test_default_settings_have_two_deepseek_candidates():
-    settings = load_gateway_settings(env={})
+    settings = load_gateway_settings(
+        env={"GATEWAY_MYSQL_PASSWORD": "test-password"}
+    )
 
     assert len(settings.candidates) == 2
     assert settings.candidates[0].base_url == "https://api.deepseek.com"
@@ -524,7 +522,12 @@ def test_settings_can_override_candidates_with_json():
         ]
     )
 
-    settings = load_gateway_settings(env={"GATEWAY_CANDIDATES": raw})
+    settings = load_gateway_settings(
+        env={
+            "GATEWAY_CANDIDATES": raw,
+            "GATEWAY_MYSQL_PASSWORD": "test-password",
+        }
+    )
 
     assert [item.base_url for item in settings.candidates] == [
         "http://first.example",
@@ -533,7 +536,7 @@ def test_settings_can_override_candidates_with_json():
     assert settings.candidates[1].api_key_env == "SECOND_KEY"
 
 
-def test_settings_parse_model_pricing_and_metering_db_path():
+def test_settings_parse_model_pricing_and_mysql_configuration():
     pricing = json.dumps(
         {
             "qwen-plus": {
@@ -546,17 +549,27 @@ def test_settings_parse_model_pricing_and_metering_db_path():
     settings = load_gateway_settings(
         env={
             "GATEWAY_MODEL_PRICING": pricing,
-            "GATEWAY_METERING_DB_PATH": "tmp/metering.db",
+            "GATEWAY_MYSQL_HOST": "db.example",
+            "GATEWAY_MYSQL_PORT": "3307",
+            "GATEWAY_MYSQL_USER": "app",
+            "GATEWAY_MYSQL_PASSWORD": "secret",
+            "GATEWAY_MYSQL_DATABASE": "gateway_db",
+            "GATEWAY_MYSQL_POOL_SIZE": "4",
         }
     )
 
-    assert settings.metering_db_path == "tmp/metering.db"
+    assert settings.mysql.host == "db.example"
+    assert settings.mysql.port == 3307
+    assert settings.mysql.user == "app"
+    assert settings.mysql.password.get_secret_value() == "secret"
+    assert settings.mysql.database == "gateway_db"
+    assert settings.mysql.pool_size == 4
     assert settings.model_pricing["qwen-plus"].input_usd_per_million_tokens == 0.4
     assert settings.model_pricing["qwen-plus"].output_usd_per_million_tokens == 1.2
 
 
 def test_non_streaming_call_is_recorded_and_summary_returns_totals(
-    start_upstream, monkeypatch, tmp_path
+    start_upstream, monkeypatch, mysql_query
 ):
     upstream = start_upstream(json_responder())
     app = make_app(
@@ -568,7 +581,6 @@ def test_non_streaming_call_is_recorded_and_summary_returns_totals(
                 output_usd_per_million_tokens=1.5,
             )
         },
-        metering_db_path=tmp_path / "metering.db",
     )
     payload = chat_payload()
     payload["metadata"] = {"tenant_id": "tenant-1"}
@@ -605,16 +617,15 @@ def test_non_streaming_call_is_recorded_and_summary_returns_totals(
             "cache_hit_count": 0,
         }
 
-    with sqlite3.connect(tmp_path / "metering.db") as connection:
-        routing_latency_ms = connection.execute(
-            "SELECT routing_latency_ms FROM usage_records"
-        ).fetchone()[0]
+    routing_latency_ms = mysql_query(
+        "SELECT routing_latency_ms FROM usage_records ORDER BY id"
+    )[0]["routing_latency_ms"]
     assert routing_latency_ms is not None
     assert routing_latency_ms >= 0.0
 
 
 def test_streaming_call_is_recorded_after_stream_ends(
-    start_upstream, monkeypatch, tmp_path
+    start_upstream, monkeypatch, mysql_query
 ):
     upstream = start_upstream(
         sse_responder(stream_chunks(("Hello",), include_usage=True))
@@ -628,7 +639,6 @@ def test_streaming_call_is_recorded_after_stream_ends(
                 output_usd_per_million_tokens=2.0,
             )
         },
-        metering_db_path=tmp_path / "metering.db",
     )
     payload = chat_payload(stream=True)
     payload["metadata"] = {"tenant_id": "tenant-1"}
@@ -655,10 +665,9 @@ def test_streaming_call_is_recorded_after_stream_ends(
         assert summary["total_output_tokens"] == 2
         assert summary["total_cost_usd"] == pytest.approx(0.000013)
 
-    with sqlite3.connect(tmp_path / "metering.db") as connection:
-        routing_latency_ms = connection.execute(
-            "SELECT routing_latency_ms FROM usage_records"
-        ).fetchone()[0]
+    routing_latency_ms = mysql_query(
+        "SELECT routing_latency_ms FROM usage_records ORDER BY id"
+    )[0]["routing_latency_ms"]
     assert routing_latency_ms is not None
     assert routing_latency_ms >= 0.0
 
@@ -672,7 +681,6 @@ def test_rate_limit_exhaustion_returns_429_with_retry_after(
     app = make_app(
         monkeypatch,
         upstream,
-        metering_db_path=tmp_path / "metering.db",
         monthly_token_quota=1000,
     )
     now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
@@ -715,7 +723,6 @@ def test_monthly_quota_exhaustion_returns_429_and_skips_upstream(
     app = make_app(
         monkeypatch,
         upstream,
-        metering_db_path=tmp_path / "metering.db",
         monthly_token_quota=10,
     )
     now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
@@ -779,7 +786,6 @@ def test_request_under_limits_is_allowed_for_another_tenant(
     app = make_app(
         monkeypatch,
         upstream,
-        metering_db_path=tmp_path / "metering.db",
         monthly_token_quota=100,
     )
     now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
@@ -829,12 +835,11 @@ def test_request_under_limits_is_allowed_for_another_tenant(
 def test_exact_cache_second_identical_request_hits_and_records_saved_cost(
     start_upstream,
     monkeypatch,
-    tmp_path,
+    mysql_query,
 ):
     upstream = start_upstream(
         json_responder(completion_payload(content="cached answer"))
     )
-    db_path = tmp_path / "metering.db"
     app = make_app(
         monkeypatch,
         upstream,
@@ -844,7 +849,6 @@ def test_exact_cache_second_identical_request_hits_and_records_saved_cost(
                 output_usd_per_million_tokens=1.5,
             )
         },
-        metering_db_path=db_path,
     )
     payload = {
         "model": "logical-model",
@@ -883,19 +887,18 @@ def test_exact_cache_second_identical_request_hits_and_records_saved_cost(
     assert summary["total_output_tokens"] == 14
     assert summary["total_cost_usd"] == pytest.approx(0.000016)
 
-    with sqlite3.connect(db_path) as connection:
-        rows = connection.execute(
-            "SELECT cache_hit, cost_usd, saved_cost_usd, estimated "
-            "FROM usage_records ORDER BY rowid"
-        ).fetchall()
-    assert rows[0][0] == 0
-    assert rows[0][1] == pytest.approx(0.000016)
-    assert rows[0][2] is None
-    assert rows[0][3] == 0
-    assert rows[1][0] == 1
-    assert rows[1][1] == 0.0
-    assert rows[1][2] == pytest.approx(0.000016)
-    assert rows[1][3] == 0
+    rows = mysql_query(
+        "SELECT cache_hit, cost_usd, saved_cost_usd, estimated "
+        "FROM usage_records ORDER BY id"
+    )
+    assert rows[0]["cache_hit"] == 0
+    assert float(rows[0]["cost_usd"]) == pytest.approx(0.000016)
+    assert rows[0]["saved_cost_usd"] is None
+    assert rows[0]["estimated"] == 0
+    assert rows[1]["cache_hit"] == 1
+    assert float(rows[1]["cost_usd"]) == 0.0
+    assert float(rows[1]["saved_cost_usd"]) == pytest.approx(0.000016)
+    assert rows[1]["estimated"] == 0
 
 
 def test_high_temperature_request_is_not_cached(
@@ -907,7 +910,6 @@ def test_high_temperature_request_is_not_cached(
     app = make_app(
         monkeypatch,
         upstream,
-        metering_db_path=tmp_path / "metering.db",
     )
     payload = {
         "model": "logical-model",
@@ -940,7 +942,6 @@ def test_different_tenants_do_not_share_cache(
     app = make_app(
         monkeypatch,
         upstream,
-        metering_db_path=tmp_path / "metering.db",
     )
     base = {
         "model": "logical-model",
@@ -978,15 +979,13 @@ def test_different_tenants_do_not_share_cache(
 def test_cache_hit_saved_cost_is_unknown_when_upstream_model_unpriced(
     start_upstream,
     monkeypatch,
-    tmp_path,
+    mysql_query,
 ):
     upstream = start_upstream(json_responder())
-    db_path = tmp_path / "metering.db"
     app = make_app(
         monkeypatch,
         upstream,
         model_pricing={},
-        metering_db_path=db_path,
     )
     payload = {
         "model": "logical-model",
@@ -1010,15 +1009,14 @@ def test_cache_hit_saved_cost_is_unknown_when_upstream_model_unpriced(
     assert summary["cache_hit_count"] == 1
     assert summary["total_cost_usd"] is None
 
-    with sqlite3.connect(db_path) as connection:
-        rows = connection.execute(
-            "SELECT cache_hit, cost_usd, saved_cost_usd, estimated "
-            "FROM usage_records ORDER BY rowid"
-        ).fetchall()
-    assert rows[1][0] == 1
-    assert rows[1][1] == 0.0
-    assert rows[1][2] is None
-    assert rows[1][3] == 1
+    rows = mysql_query(
+        "SELECT cache_hit, cost_usd, saved_cost_usd, estimated "
+        "FROM usage_records ORDER BY id"
+    )
+    assert rows[1]["cache_hit"] == 1
+    assert float(rows[1]["cost_usd"]) == 0.0
+    assert rows[1]["saved_cost_usd"] is None
+    assert rows[1]["estimated"] == 1
 
 
 def test_streaming_requests_are_not_cached(
@@ -1032,7 +1030,6 @@ def test_streaming_requests_are_not_cached(
     app = make_app(
         monkeypatch,
         upstream,
-        metering_db_path=tmp_path / "metering.db",
     )
     payload = {
         "model": "logical-model",
@@ -1070,7 +1067,6 @@ def test_no_route_request_returns_503_without_calling_upstream(
     app = make_app(
         monkeypatch,
         upstream,
-        metering_db_path=tmp_path / "metering.db",
     )
     payload = {
         "model": "unmapped-model",
@@ -1104,7 +1100,6 @@ def test_trace_records_successful_request_decision_chain(
         monkeypatch,
         upstream,
         provider_names=("primary",),
-        metering_db_path=tmp_path / "trace.db",
     )
     payload = chat_payload()
     payload["metadata"] = {"tenant_id": "tenant-trace"}
@@ -1165,7 +1160,6 @@ def test_trace_marks_fallback_and_attempted_providers(
         primary,
         secondary,
         provider_names=("primary", "fallback"),
-        metering_db_path=tmp_path / "fallback.db",
     )
 
     with TestClient(app) as client:
@@ -1200,7 +1194,6 @@ def test_trace_for_cache_hit_and_missing_trace(
                 output_usd_per_million_tokens=2.0,
             )
         },
-        metering_db_path=tmp_path / "cache-trace.db",
     )
 
     with TestClient(app) as client:
@@ -1227,6 +1220,214 @@ def test_trace_for_cache_hit_and_missing_trace(
     assert missing_response.json()["error"]["code"] == "trace_not_found"
 
 
+def test_circuit_opens_after_failures_and_skips_primary_upstream(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    primary = start_upstream(status_responder(503))
+    secondary = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        primary,
+        secondary,
+        provider_names=("primary", "fallback"),
+        circuit_failure_threshold=2,
+        circuit_open_seconds=30.0,
+        routing_weights=RoutingWeights(cost=1.0, latency=0.0, health=0.0),
+    )
+
+    payload = chat_payload()
+    payload["temperature"] = 0.7
+    with TestClient(app) as client:
+        assert client.post("/v1/chat/completions", json=payload).status_code == 200
+        assert client.post("/v1/chat/completions", json=payload).status_code == 200
+        assert app.state.provider_health.get_state("primary") == "open"
+        third = client.post("/v1/chat/completions", json=payload)
+        trace = client.get(f"/v1/traces/{third.json()['id']}")
+
+    assert third.status_code == 200
+    assert len(primary.requests) == 2
+    assert len(secondary.requests) == 3
+    assert trace.status_code == 200
+    payload = trace.json()
+    assert payload["actual_provider"] == "fallback"
+    assert payload["routing"]["candidates"][0]["provider"] == "fallback"
+    assert {
+        item["provider"]: item["reason"]
+        for item in payload["routing"]["excluded"]
+    }["primary"] == "circuit_open"
+    assert payload["skipped_providers"] == []
+    assert payload["half_open_probe_triggered"] is False
+
+
+@pytest.mark.parametrize("status_code", [400, 401])
+def test_client_errors_do_not_open_circuit(
+    start_upstream,
+    monkeypatch,
+    status_code,
+):
+    primary = start_upstream(status_responder(status_code))
+    secondary = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        primary,
+        secondary,
+        provider_names=("primary", "fallback"),
+        circuit_failure_threshold=1,
+    )
+
+    payload = chat_payload()
+    payload["temperature"] = 0.7
+    with TestClient(app) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        second = client.post("/v1/chat/completions", json=payload)
+        state = app.state.provider_health.get_state("primary")
+
+    assert first.status_code == status_code
+    assert second.status_code == status_code
+    assert len(primary.requests) == 2
+    assert secondary.requests == []
+    assert state == "closed"
+
+
+def test_half_open_probe_success_closes_circuit_and_reports_trace(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    primary_attempts = 0
+
+    def primary_responder(handler, body):
+        nonlocal primary_attempts
+        primary_attempts += 1
+        if primary_attempts == 1:
+            _send_json(handler, 503, {"error": {"message": "temporary failure"}})
+            return
+        _send_json(handler, 200, completion_payload(content="primary-recovered"))
+
+    primary = start_upstream(primary_responder)
+    secondary = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        primary,
+        secondary,
+        provider_names=("primary", "fallback"),
+        circuit_failure_threshold=1,
+        circuit_open_seconds=30.0,
+        circuit_half_open_max_probes=1,
+        routing_weights=RoutingWeights(cost=1.0, latency=0.0, health=0.0),
+    )
+    payload = chat_payload()
+    payload["temperature"] = 0.7
+
+    with TestClient(app) as client:
+        first = client.post("/v1/chat/completions", json=payload)
+        assert first.status_code == 200
+        assert app.state.provider_health.get_state("primary") == "open"
+        app.state.provider_health.set_state("primary", "half_open")
+        second = client.post("/v1/chat/completions", json=payload)
+        trace = client.get(f"/v1/traces/{second.json()['id']}")
+        state = app.state.provider_health.get_state("primary")
+
+    assert second.status_code == 200
+    assert second.json()["choices"][0]["message"]["content"] == "primary-recovered"
+    assert state == "closed"
+    assert len(primary.requests) == 2
+    assert len(secondary.requests) == 1
+    payload = trace.json()
+    assert payload["actual_provider"] == "primary"
+    assert payload["half_open_probe_triggered"] is True
+    assert payload["routing"]["candidates"][0]["circuit_state"] == "half_open"
+    assert payload["routing"]["candidates"][0]["probe_required"] is True
+
+
+def test_all_open_circuits_return_503_without_upstream_calls(
+    start_upstream,
+    monkeypatch,
+):
+    primary = start_upstream(json_responder())
+    secondary = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        primary,
+        secondary,
+        provider_names=("primary", "fallback"),
+        circuit_failure_threshold=1,
+    )
+    app.state.provider_health.set_state("primary", "open")
+    app.state.provider_health.set_state("fallback", "open")
+    payload = chat_payload()
+    payload["temperature"] = 0.7
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"]["code"] == "no_route_available"
+    assert body["error"]["type"] == "routing_error"
+    assert primary.requests == []
+    assert secondary.requests == []
+
+
+def test_streaming_pre_first_packet_failure_opens_circuit(
+    start_upstream,
+    monkeypatch,
+):
+    primary = start_upstream(sse_responder([role_chunk()], done=False))
+    secondary = start_upstream(sse_responder(stream_chunks(("second-token",))))
+    app = make_app(
+        monkeypatch,
+        primary,
+        secondary,
+        provider_names=("primary", "fallback"),
+        circuit_failure_threshold=1,
+        circuit_open_seconds=30.0,
+    )
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=chat_payload(stream=True))
+        state = app.state.provider_health.get_state("primary")
+
+    assert response.status_code == 200
+    assert extract_stream_tokens(response.text) == ["second-token"]
+    assert state == "open"
+    assert len(primary.requests) == 1
+
+
+def test_streaming_post_first_packet_failure_does_not_open_circuit(
+    start_upstream,
+    monkeypatch,
+):
+    primary = start_upstream(
+        sse_responder(
+            [role_chunk(), token_chunk("first-only")],
+            done=False,
+        )
+    )
+    secondary = start_upstream(sse_responder(stream_chunks(("second-only",))))
+    app = make_app(
+        monkeypatch,
+        primary,
+        secondary,
+        provider_names=("primary", "fallback"),
+        circuit_failure_threshold=1,
+        circuit_open_seconds=30.0,
+    )
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=chat_payload(stream=True))
+        state = app.state.provider_health.get_state("primary")
+
+    assert response.status_code == 200
+    assert "first-only" in response.text
+    assert "second-only" not in response.text
+    assert state == "closed"
+    assert len(primary.requests) == 1
+    assert secondary.requests == []
+
+
 def test_streaming_request_writes_trace_after_stream_ends(
     start_upstream,
     monkeypatch,
@@ -1239,7 +1440,6 @@ def test_streaming_request_writes_trace_after_stream_ends(
         primary,
         secondary,
         provider_names=("primary", "fallback"),
-        metering_db_path=tmp_path / "stream-trace.db",
     )
 
     with TestClient(app) as client:

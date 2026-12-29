@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from app.metering.pricing import ModelPricing
 from app.providers.base import ModelCapabilities, ProviderConfig
 from app.routing.models import RoutingWeights
+from app.storage.mysql import MySQLSettings
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODEL_MAP = {
@@ -20,12 +21,7 @@ class GatewaySettings(BaseModel):
     connect_timeout_seconds: float = Field(default=5.0, gt=0)
     read_timeout_seconds: float = Field(default=60.0, gt=0)
     model_pricing: dict[str, ModelPricing] = Field(default_factory=dict)
-    metering_db_path: str = Field(
-        default_factory=lambda: os.environ.get(
-            "GATEWAY_METERING_DB_PATH", "data/metering.db"
-        ),
-        min_length=1,
-    )
+    mysql: MySQLSettings
     rate_limit_capacity: int = Field(default=60, ge=1)
     rate_limit_refill_per_second: float = Field(default=1.0, gt=0)
     monthly_token_quota: int = Field(default=1_000_000, ge=0)
@@ -33,6 +29,9 @@ class GatewaySettings(BaseModel):
     routing_weights: RoutingWeights = Field(default_factory=RoutingWeights)
     routing_score_threshold: float = Field(default=0.0, ge=0.0)
     routing_latency_ewma_alpha: float = Field(default=0.2, gt=0.0, le=1.0)
+    circuit_failure_threshold: int = Field(default=5, ge=1)
+    circuit_open_seconds: float = Field(default=30.0, gt=0.0)
+    circuit_half_open_max_probes: int = Field(default=1, ge=1)
 
 
 def _parse_model_pricing(raw: str | None) -> dict[str, ModelPricing]:
@@ -99,6 +98,27 @@ def load_gateway_settings(
             ),
         ]
 
+    mysql_password = source.get("GATEWAY_MYSQL_PASSWORD")
+    if not mysql_password:
+        raise ValueError("GATEWAY_MYSQL_PASSWORD must be set to a non-empty value")
+    mysql_settings = MySQLSettings(
+        host=source.get("GATEWAY_MYSQL_HOST", "127.0.0.1"),
+        port=int(source.get("GATEWAY_MYSQL_PORT", "3306")),
+        user=source.get("GATEWAY_MYSQL_USER", "gateway"),
+        password=mysql_password,
+        database=source.get("GATEWAY_MYSQL_DATABASE", "llm_gateway"),
+        pool_size=int(source.get("GATEWAY_MYSQL_POOL_SIZE", "10")),
+        pool_timeout_seconds=float(
+            source.get("GATEWAY_MYSQL_POOL_TIMEOUT_SECONDS", "5")
+        ),
+        pool_recycle_seconds=float(
+            source.get("GATEWAY_MYSQL_POOL_RECYCLE_SECONDS", "1800")
+        ),
+        connect_timeout_seconds=float(
+            source.get("GATEWAY_MYSQL_CONNECT_TIMEOUT_SECONDS", "5")
+        ),
+    )
+
     return GatewaySettings(
         candidates=candidates,
         connect_timeout_seconds=float(
@@ -106,7 +126,7 @@ def load_gateway_settings(
         ),
         read_timeout_seconds=float(source.get("GATEWAY_READ_TIMEOUT_SECONDS", "60")),
         model_pricing=_parse_model_pricing(source.get("GATEWAY_MODEL_PRICING")),
-        metering_db_path=source.get("GATEWAY_METERING_DB_PATH", "data/metering.db"),
+        mysql=mysql_settings,
         rate_limit_capacity=int(
             source.get("GATEWAY_RATE_LIMIT_CAPACITY", "60")
         ),
@@ -133,5 +153,14 @@ def load_gateway_settings(
         ),
         routing_latency_ewma_alpha=float(
             source.get("GATEWAY_ROUTING_LATENCY_EWMA_ALPHA", "0.2")
+        ),
+        circuit_failure_threshold=int(
+            source.get("GATEWAY_CIRCUIT_FAILURE_THRESHOLD", "5")
+        ),
+        circuit_open_seconds=float(
+            source.get("GATEWAY_CIRCUIT_OPEN_SECONDS", "30")
+        ),
+        circuit_half_open_max_probes=int(
+            source.get("GATEWAY_CIRCUIT_HALF_OPEN_MAX_PROBES", "1")
         ),
     )

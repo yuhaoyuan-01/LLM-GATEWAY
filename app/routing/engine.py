@@ -5,7 +5,7 @@ from app.core.models import ChatRequest
 from app.metering.latency import LatencyTracker
 from app.metering.pricing import ModelPricing, calculate_cost_usd
 from app.providers.base import ModelCapabilities
-from app.providers.health import ProviderHealthRegistry
+from app.providers.health import CircuitState, ProviderHealthRegistry
 from app.routing.models import (
     ExcludedCandidate,
     RouteCandidate,
@@ -128,6 +128,7 @@ class RoutingEngine:
                 float,
                 float | None,
                 float | None,
+                CircuitState,
             ]
         ] = []
         input_tokens = estimate_input_tokens(request)
@@ -163,6 +164,17 @@ class RoutingEngine:
                     )
                 )
                 continue
+            health_state = self._health_registry.get_state(candidate.provider)
+            if health_state is CircuitState.OPEN:
+                excluded.append(
+                    ExcludedCandidate(
+                        provider=candidate.provider,
+                        upstream_model=upstream_model,
+                        provider_index=candidate.provider_index,
+                        reason="circuit_open",
+                    )
+                )
+                continue
 
             pricing = self._pricing.get(upstream_model)
             if pricing is None:
@@ -189,6 +201,7 @@ class RoutingEngine:
                     health_score,
                     estimated_cost,
                     latency_ms,
+                    health_state,
                 )
             )
 
@@ -210,9 +223,14 @@ class RoutingEngine:
         latency_scores = _normalize_lower_is_better(latency_values)
 
         scored: list[RouteCandidate] = []
-        for index, (candidate, upstream_model, health_score, _, _) in enumerate(
-            eligible
-        ):
+        for index, (
+            candidate,
+            upstream_model,
+            health_score,
+            _,
+            _,
+            health_state,
+        ) in enumerate(eligible):
             score = (
                 self._weights.cost * cost_scores[index]
                 + self._weights.latency * latency_scores[index]
@@ -237,6 +255,8 @@ class RoutingEngine:
                     cost_score=cost_scores[index],
                     latency_score=latency_scores[index],
                     health_score=health_score,
+                    circuit_state=health_state,
+                    probe_required=health_state is CircuitState.HALF_OPEN,
                 )
             )
 

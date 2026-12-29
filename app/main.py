@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from app.api.chat import router as chat_router
@@ -14,10 +16,15 @@ from app.metering.store import MeteringStore
 from app.providers.health import ProviderHealthRegistry
 from app.providers.openai_compatible import OpenAICompatibleProvider, ProviderChain
 from app.routing import RoutingCandidateSpec, RoutingEngine
+from app.storage import MySQLConnectionPool
 from app.tracing import TraceStore
 
 
-def build_provider_chain(settings: GatewaySettings) -> ProviderChain:
+def build_provider_chain(
+    settings: GatewaySettings,
+    *,
+    health_registry: ProviderHealthRegistry | None = None,
+) -> ProviderChain:
     providers = [
         OpenAICompatibleProvider(
             candidate,
@@ -26,24 +33,45 @@ def build_provider_chain(settings: GatewaySettings) -> ProviderChain:
         )
         for candidate in settings.candidates
     ]
-    return ProviderChain(providers)
+    return ProviderChain(providers, health_registry=health_registry)
 
 
 def create_app(settings: GatewaySettings | None = None) -> FastAPI:
     gateway_settings = settings or load_gateway_settings()
-    application = FastAPI(title="LLM Inference Gateway", version="0.7.0")
-    provider_chain = build_provider_chain(gateway_settings)
+    mysql_pool = MySQLConnectionPool(gateway_settings.mysql)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        try:
+            yield
+        finally:
+            mysql_pool.close()
+
+    application = FastAPI(
+        title="LLM Inference Gateway",
+        version="0.9.0",
+        lifespan=lifespan,
+    )
+    application.state.mysql_pool = mysql_pool
+    health_registry = ProviderHealthRegistry(
+        failure_threshold=gateway_settings.circuit_failure_threshold,
+        open_seconds=gateway_settings.circuit_open_seconds,
+        half_open_max_probes=gateway_settings.circuit_half_open_max_probes,
+    )
+    provider_chain = build_provider_chain(
+        gateway_settings,
+        health_registry=health_registry,
+    )
     application.state.provider_chain = provider_chain
-    application.state.trace_store = TraceStore(gateway_settings.metering_db_path)
+    application.state.trace_store = TraceStore(mysql_pool)
     application.state.cache = ExactResponseCache(
         max_temperature=gateway_settings.cache_max_temperature
     )
     metering = MeteringService(
-        store=MeteringStore(gateway_settings.metering_db_path),
+        store=MeteringStore(mysql_pool),
         pricing=gateway_settings.model_pricing,
     )
     application.state.metering = metering
-    health_registry = ProviderHealthRegistry()
     routing = RoutingEngine(
         [
             RoutingCandidateSpec(

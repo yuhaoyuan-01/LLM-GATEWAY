@@ -1,35 +1,32 @@
-from contextlib import closing
 from datetime import datetime, timezone
-import sqlite3
 import threading
-from pathlib import Path
 
 from app.core.models import UsageRecord
 from app.metering.models import MeteringSummary
+from app.storage.mysql import MySQLConnectionPool
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_records (
-    request_id TEXT NOT NULL,
-    tenant_id TEXT NOT NULL,
-    logical_model TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    upstream_model TEXT NOT NULL,
-    input_tokens INTEGER NOT NULL,
-    output_tokens INTEGER NOT NULL,
-    cost_usd REAL,
-    saved_cost_usd REAL,
-    latency_ms REAL NOT NULL,
-    routing_latency_ms REAL,
-    ttft_ms REAL,
-    cache_hit INTEGER NOT NULL CHECK (cache_hit IN (0, 1)),
-    estimated INTEGER NOT NULL CHECK (estimated IN (0, 1)),
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_usage_records_tenant_model_created
-    ON usage_records (tenant_id, logical_model, created_at);
-CREATE INDEX IF NOT EXISTS idx_usage_records_created
-    ON usage_records (created_at);
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    request_id VARCHAR(128) NOT NULL,
+    tenant_id VARCHAR(128) NOT NULL,
+    logical_model VARCHAR(128) NOT NULL,
+    provider VARCHAR(128) NOT NULL,
+    upstream_model VARCHAR(128) NOT NULL,
+    input_tokens INT UNSIGNED NOT NULL,
+    output_tokens INT UNSIGNED NOT NULL,
+    cost_usd DECIMAL(20, 12) NULL,
+    saved_cost_usd DECIMAL(20, 12) NULL,
+    latency_ms DOUBLE NOT NULL,
+    routing_latency_ms DOUBLE NULL,
+    ttft_ms DOUBLE NULL,
+    cache_hit TINYINT(1) NOT NULL,
+    estimated TINYINT(1) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    INDEX idx_usage_records_tenant_model_created
+        (tenant_id, logical_model, created_at),
+    INDEX idx_usage_records_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """
 
 INSERT_SQL = """
@@ -49,7 +46,7 @@ INSERT INTO usage_records (
     cache_hit,
     estimated,
     created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
 
@@ -59,20 +56,16 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _format_timestamp(value: datetime) -> str:
-    return _as_utc(value).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+def _to_mysql_datetime(value: datetime) -> datetime:
+    # MySQL DATETIME has no timezone; store the UTC wall clock explicitly.
+    return _as_utc(value).replace(tzinfo=None)
 
 
 class MeteringStore:
-    def __init__(self, db_path: str | Path) -> None:
-        self.db_path = str(db_path)
+    def __init__(self, pool: MySQLConnectionPool) -> None:
+        self._pool = pool
         self._initialized = False
         self._init_lock = threading.Lock()
-
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        return connection
 
     def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -80,67 +73,72 @@ class MeteringStore:
         with self._init_lock:
             if self._initialized:
                 return
-            if self.db_path != ":memory:":
-                Path(self.db_path).expanduser().resolve().parent.mkdir(
-                    parents=True,
-                    exist_ok=True,
-                )
-            with closing(self._connect()) as connection:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.executescript(SCHEMA)
-                columns = {
-                    row[1]
-                    for row in connection.execute(
-                        "PRAGMA table_info(usage_records)"
+            with self._pool.connection() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(SCHEMA)
+                    cursor.execute(
+                        """
+                        SELECT COLUMN_NAME
+                        FROM information_schema.COLUMNS
+                        WHERE TABLE_SCHEMA = DATABASE()
+                          AND TABLE_NAME = 'usage_records'
+                        """
                     )
-                }
-                if "saved_cost_usd" not in columns:
-                    connection.execute(
-                        "ALTER TABLE usage_records ADD COLUMN saved_cost_usd REAL"
-                    )
-                if "routing_latency_ms" not in columns:
-                    connection.execute(
-                        "ALTER TABLE usage_records ADD COLUMN routing_latency_ms REAL"
-                    )
+                    columns = {
+                        str(row["COLUMN_NAME"]) for row in cursor.fetchall()
+                    }
+                    if "saved_cost_usd" not in columns:
+                        cursor.execute(
+                            "ALTER TABLE usage_records ADD COLUMN "
+                            "saved_cost_usd DECIMAL(20, 12) NULL AFTER cost_usd"
+                        )
+                    if "routing_latency_ms" not in columns:
+                        cursor.execute(
+                            "ALTER TABLE usage_records ADD COLUMN "
+                            "routing_latency_ms DOUBLE NULL AFTER latency_ms"
+                        )
                 connection.commit()
             self._initialized = True
 
     def insert(self, record: UsageRecord) -> None:
         self._ensure_initialized()
-        with closing(self._connect()) as connection:
-            connection.execute(
-                INSERT_SQL,
-                (
-                    record.request_id,
-                    record.tenant_id,
-                    record.logical_model,
-                    record.provider,
-                    record.upstream_model,
-                    record.input_tokens,
-                    record.output_tokens,
-                    record.cost_usd,
-                    record.saved_cost_usd,
-                    record.latency_ms,
-                    record.routing_latency_ms,
-                    record.ttft_ms,
-                    int(record.cache_hit),
-                    int(record.estimated),
-                    _format_timestamp(record.created_at),
-                ),
-            )
+        with self._pool.connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    INSERT_SQL,
+                    (
+                        record.request_id,
+                        record.tenant_id,
+                        record.logical_model,
+                        record.provider,
+                        record.upstream_model,
+                        record.input_tokens,
+                        record.output_tokens,
+                        record.cost_usd,
+                        record.saved_cost_usd,
+                        record.latency_ms,
+                        record.routing_latency_ms,
+                        record.ttft_ms,
+                        int(record.cache_hit),
+                        int(record.estimated),
+                        _to_mysql_datetime(record.created_at),
+                    ),
+                )
             connection.commit()
 
     def latency_samples(self) -> list[tuple[str, str, float]]:
         self._ensure_initialized()
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """
-                SELECT provider, upstream_model, latency_ms
-                FROM usage_records
-                WHERE cache_hit = 0
-                ORDER BY created_at, rowid
-                """
-            ).fetchall()
+        with self._pool.connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT provider, upstream_model, latency_ms
+                    FROM usage_records
+                    WHERE cache_hit = 0
+                    ORDER BY created_at, id
+                    """
+                )
+                rows = cursor.fetchall()
         return [
             (str(row["provider"]), str(row["upstream_model"]), float(row["latency_ms"]))
             for row in rows
@@ -158,17 +156,17 @@ class MeteringStore:
         clauses: list[str] = []
         parameters: list[object] = []
         if tenant_id is not None:
-            clauses.append("tenant_id = ?")
+            clauses.append("tenant_id = %s")
             parameters.append(tenant_id)
         if logical_model is not None:
-            clauses.append("logical_model = ?")
+            clauses.append("logical_model = %s")
             parameters.append(logical_model)
         if from_time is not None:
-            clauses.append("created_at >= ?")
-            parameters.append(_format_timestamp(from_time))
+            clauses.append("created_at >= %s")
+            parameters.append(_to_mysql_datetime(from_time))
         if to_time is not None:
-            clauses.append("created_at <= ?")
-            parameters.append(_format_timestamp(to_time))
+            clauses.append("created_at <= %s")
+            parameters.append(_to_mysql_datetime(to_time))
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"""
@@ -185,8 +183,10 @@ class MeteringStore:
             FROM usage_records
             {where}
         """
-        with closing(self._connect()) as connection:
-            row = connection.execute(query, parameters).fetchone()
+        with self._pool.connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(query, parameters)
+                row = cursor.fetchone()
 
         total_requests = int(row["total_requests"])
         if total_requests == 0:

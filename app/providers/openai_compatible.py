@@ -22,6 +22,11 @@ from app.providers.base import (
     ProviderConfig,
     StreamEvent,
 )
+from app.providers.health import (
+    CircuitPermit,
+    CircuitState,
+    ProviderHealthRegistry,
+)
 
 
 def _estimate_text_chars(texts: Sequence[str]) -> int:
@@ -376,15 +381,41 @@ class OpenAICompatibleProvider(Provider):
         )
 
 
+def _health_failure_reason(error: ProviderCallError) -> str | None:
+    """Only upstream-health failures feed the circuit breaker."""
+    if error.code in {"provider_api_key_missing", "model_not_mapped"}:
+        return None
+    if error.status_code == 429 or (
+        error.status_code is not None and 500 <= error.status_code < 600
+    ):
+        return error.code
+    if error.status_code is None and error.code in {
+        "upstream_timeout",
+        "upstream_transport_error",
+    }:
+        return error.code
+    return None
+
+
 class ProviderChain:
-    def __init__(self, providers: Sequence[Provider]) -> None:
+    def __init__(
+        self,
+        providers: Sequence[Provider],
+        *,
+        health_registry: ProviderHealthRegistry | None = None,
+    ) -> None:
         if len(providers) < 2:
             raise ValueError("ProviderChain requires at least two candidates")
         self._providers = tuple(providers)
+        self._health_registry = health_registry or ProviderHealthRegistry()
 
     @property
     def providers(self) -> tuple[Provider, ...]:
         return self._providers
+
+    @property
+    def health_registry(self) -> ProviderHealthRegistry:
+        return self._health_registry
 
     def _ordered_providers(
         self,
@@ -394,28 +425,71 @@ class ProviderChain:
             return self._providers
         return tuple(providers)
 
+    def _record_skipped(
+        self,
+        provider: Provider,
+        skipped_log: list[dict[str, str]] | None,
+    ) -> None:
+        if skipped_log is None:
+            return
+        name = getattr(provider, "provider_name", type(provider).__name__)
+        reason = (
+            "half_open_probe_busy"
+            if self._health_registry.get_state(name) is CircuitState.HALF_OPEN
+            else "circuit_open"
+        )
+        skipped_log.append({"provider": name, "reason": reason})
+
+    def _settle_failure(self, permit: CircuitPermit, error: ProviderCallError) -> None:
+        reason = _health_failure_reason(error)
+        if reason is None:
+            self._health_registry.release(permit)
+        else:
+            self._health_registry.record_failure(permit, reason)
+
     async def complete_with_provider(
         self,
         request: ChatRequest,
         *,
         providers: Sequence[Provider] | None = None,
         attempt_log: list[str] | None = None,
+        skipped_log: list[dict[str, str]] | None = None,
+        probe_log: list[str] | None = None,
     ) -> tuple[ChatResponse, Provider]:
         last_error: ProviderCallError | None = None
+        skipped_any = False
         for provider in self._ordered_providers(providers):
+            name = getattr(provider, "provider_name", type(provider).__name__)
+            permit = self._health_registry.try_acquire(name)
+            if permit is None:
+                skipped_any = True
+                self._record_skipped(provider, skipped_log)
+                continue
+            if permit.probe and probe_log is not None:
+                probe_log.append(name)
             if attempt_log is not None:
-                attempt_log.append(
-                    getattr(provider, "provider_name", type(provider).__name__)
-                )
+                attempt_log.append(name)
             try:
                 response = await provider.complete(request)
-                return response, provider
             except ProviderCallError as exc:
+                self._settle_failure(permit, exc)
                 if not exc.fallbackable:
                     raise
                 last_error = exc
+                continue
+            except BaseException:
+                self._health_registry.release(permit)
+                raise
+            self._health_registry.record_success(permit)
+            return response, provider
         if last_error is not None:
             raise last_error
+        if skipped_any:
+            raise ProviderCallError(
+                "all upstream candidates are unavailable due to open circuits",
+                code="no_route_available",
+                status_code=503,
+            )
         raise ProviderCallError(
             "all upstream candidates failed",
             code="all_candidates_failed",
@@ -432,13 +506,22 @@ class ProviderChain:
         *,
         providers: Sequence[Provider] | None = None,
         attempt_log: list[str] | None = None,
+        skipped_log: list[dict[str, str]] | None = None,
+        probe_log: list[str] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         last_error: ProviderCallError | None = None
+        skipped_any = False
         for provider in self._ordered_providers(providers):
+            name = getattr(provider, "provider_name", type(provider).__name__)
+            permit = self._health_registry.try_acquire(name)
+            if permit is None:
+                skipped_any = True
+                self._record_skipped(provider, skipped_log)
+                continue
+            if permit.probe and probe_log is not None:
+                probe_log.append(name)
             if attempt_log is not None:
-                attempt_log.append(
-                    getattr(provider, "provider_name", type(provider).__name__)
-                )
+                attempt_log.append(name)
             committed = False
             try:
                 async with aclosing(provider.stream_complete(request)) as stream:
@@ -446,20 +529,36 @@ class ProviderChain:
                         committed = True
                         yield event
             except ProviderCallError as exc:
-                if committed or not exc.fallbackable:
+                if committed:
+                    self._health_registry.release(permit)
+                    raise
+                self._settle_failure(permit, exc)
+                if not exc.fallbackable:
                     raise
                 last_error = exc
                 continue
+            except BaseException:
+                self._health_registry.release(permit)
+                raise
             if committed:
+                self._health_registry.record_success(permit)
                 return
-            last_error = ProviderCallError(
+            empty_error = ProviderCallError(
                 "upstream returned an empty stream",
                 code="upstream_empty_stream",
                 status_code=502,
                 fallbackable=True,
             )
+            self._settle_failure(permit, empty_error)
+            last_error = empty_error
         if last_error is not None:
             raise last_error
+        if skipped_any:
+            raise ProviderCallError(
+                "all upstream candidates are unavailable due to open circuits",
+                code="no_route_available",
+                status_code=503,
+            )
         raise ProviderCallError(
             "all upstream candidates failed",
             code="all_candidates_failed",

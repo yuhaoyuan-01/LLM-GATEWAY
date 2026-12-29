@@ -1,36 +1,35 @@
-from contextlib import closing
-import sqlite3
+from datetime import datetime, timezone
+import json
 import threading
-from pathlib import Path
 
+from app.storage.mysql import MySQLConnectionPool
 from app.tracing.models import RequestTrace
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS request_traces (
-    request_id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL,
-    logical_model TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    payload TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_request_traces_tenant_model_created
-    ON request_traces (tenant_id, logical_model, created_at);
-CREATE INDEX IF NOT EXISTS idx_request_traces_created
-    ON request_traces (created_at);
+    request_id VARCHAR(128) NOT NULL PRIMARY KEY,
+    tenant_id VARCHAR(128) NOT NULL,
+    logical_model VARCHAR(128) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    payload JSON NOT NULL,
+    INDEX idx_request_traces_tenant_model_created
+        (tenant_id, logical_model, created_at),
+    INDEX idx_request_traces_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """
 
 
+def _to_mysql_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 class TraceStore:
-    def __init__(self, db_path: str | Path) -> None:
-        self.db_path = str(db_path)
+    def __init__(self, pool: MySQLConnectionPool) -> None:
+        self._pool = pool
         self._initialized = False
         self._init_lock = threading.Lock()
-
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        return connection
 
     def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -38,56 +37,59 @@ class TraceStore:
         with self._init_lock:
             if self._initialized:
                 return
-            if self.db_path != ":memory:":
-                Path(self.db_path).expanduser().resolve().parent.mkdir(
-                    parents=True,
-                    exist_ok=True,
-                )
-            with closing(self._connect()) as connection:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.executescript(SCHEMA)
+            with self._pool.connection() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(SCHEMA)
                 connection.commit()
             self._initialized = True
 
     def save(self, trace: RequestTrace) -> None:
         self._ensure_initialized()
-        with closing(self._connect()) as connection:
-            connection.execute(
-                """
-                INSERT INTO request_traces (
-                    request_id,
-                    tenant_id,
-                    logical_model,
-                    created_at,
-                    payload
-                ) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(request_id) DO UPDATE SET
-                    tenant_id = excluded.tenant_id,
-                    logical_model = excluded.logical_model,
-                    created_at = excluded.created_at,
-                    payload = excluded.payload
-                """,
-                (
-                    trace.request_id,
-                    trace.tenant_id,
-                    trace.logical_model,
-                    trace.created_at.isoformat(),
-                    trace.model_dump_json(),
-                ),
-            )
+        with self._pool.connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO request_traces (
+                        request_id,
+                        tenant_id,
+                        logical_model,
+                        created_at,
+                        payload
+                    ) VALUES (%s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        tenant_id = VALUES(tenant_id),
+                        logical_model = VALUES(logical_model),
+                        created_at = VALUES(created_at),
+                        payload = VALUES(payload)
+                    """,
+                    (
+                        trace.request_id,
+                        trace.tenant_id,
+                        trace.logical_model,
+                        _to_mysql_datetime(trace.created_at),
+                        trace.model_dump_json(),
+                    ),
+                )
             connection.commit()
 
     def get(self, request_id: str) -> RequestTrace | None:
         self._ensure_initialized()
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                """
-                SELECT payload
-                FROM request_traces
-                WHERE request_id = ?
-                """,
-                (request_id,),
-            ).fetchone()
+        with self._pool.connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT payload
+                    FROM request_traces
+                    WHERE request_id = %s
+                    """,
+                    (request_id,),
+                )
+                row = cursor.fetchone()
         if row is None:
             return None
-        return RequestTrace.model_validate_json(row["payload"])
+        payload = row["payload"]
+        if isinstance(payload, (bytes, bytearray)):
+            payload = payload.decode("utf-8")
+        if not isinstance(payload, str):
+            payload = json.dumps(payload)
+        return RequestTrace.model_validate_json(payload)

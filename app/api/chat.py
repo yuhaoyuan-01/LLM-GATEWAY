@@ -14,17 +14,27 @@ from app.metering.service import MeteringService
 from app.providers.base import ProviderCallError, StreamEvent
 from app.providers.openai_compatible import ProviderChain
 from app.routing import NoRouteAvailable, RoutingEngine
-from app.tracing import RequestTrace, TraceLimiting, TraceStore
+from app.tracing import (
+    RequestTrace,
+    TraceLimiting,
+    TraceSkippedProvider,
+    TraceStore,
+)
 
 router = APIRouter(prefix="/v1", tags=["chat"])
 
 
 def _error_payload(error: ProviderCallError) -> ErrorResponse:
+    error_type = (
+        "routing_error"
+        if error.code == "no_route_available"
+        else ("upstream_error" if error.status_code is not None else "provider_error")
+    )
     return ErrorResponse(
         error=ErrorDetail(
             code=error.code,
             message=error.message,
-            type="upstream_error" if error.status_code is not None else "provider_error",
+            type=error_type,
         )
     )
 
@@ -156,11 +166,15 @@ async def create_chat_completion(
             for candidate in decision.candidates
         ]
         attempt_log: list[str] = []
+        skipped_log: list[dict[str, str]] = []
+        probe_log: list[str] = []
         try:
             response, provider = await chain.complete_with_provider(
                 request,
                 providers=ordered_providers,
                 attempt_log=attempt_log,
+                skipped_log=skipped_log,
+                probe_log=probe_log,
             )
         except ProviderCallError as error:
             return _error_response(error)
@@ -197,6 +211,14 @@ async def create_chat_completion(
             actual_provider=provider_name,
             fallback_triggered=len(attempt_log) > 1,
             attempted_providers=list(attempt_log),
+            skipped_providers=[
+                TraceSkippedProvider(
+                    provider=item["provider"],
+                    reason=item["reason"],
+                )
+                for item in skipped_log
+            ],
+            half_open_probe_triggered=bool(probe_log),
             usage_record=finalized,
         )
         await asyncio.to_thread(trace_store.save, trace)
@@ -211,10 +233,14 @@ async def create_chat_completion(
         for candidate in decision.candidates
     ]
     attempt_log: list[str] = []
+    skipped_log: list[dict[str, str]] = []
+    probe_log: list[str] = []
     iterator = chain.stream_complete(
         request,
         providers=ordered_providers,
         attempt_log=attempt_log,
+        skipped_log=skipped_log,
+        probe_log=probe_log,
     )
     prefetched: list[StreamEvent] = []
     try:
@@ -267,6 +293,14 @@ async def create_chat_completion(
                     actual_provider=finalized.provider,
                     fallback_triggered=len(attempt_log) > 1,
                     attempted_providers=list(attempt_log),
+                    skipped_providers=[
+                        TraceSkippedProvider(
+                            provider=item["provider"],
+                            reason=item["reason"],
+                        )
+                        for item in skipped_log
+                    ],
+                    half_open_probe_triggered=bool(probe_log),
                     usage_record=finalized,
                 )
                 await asyncio.to_thread(trace_store.save, trace)

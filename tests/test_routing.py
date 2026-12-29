@@ -279,7 +279,7 @@ def test_all_excluded_raises_no_route_available() -> None:
 
 
 def test_all_candidates_below_threshold_raises_no_route_available() -> None:
-    health = ProviderHealthRegistry({"degraded": "open"})
+    health = ProviderHealthRegistry({"degraded": "half_open"})
     engine = RoutingEngine(
         [
             _candidate(
@@ -290,7 +290,7 @@ def test_all_candidates_below_threshold_raises_no_route_available() -> None:
         ],
         health_registry=health,
         weights=RoutingWeights(cost=0.1, latency=0.1, health=0.8),
-        score_threshold=0.5,
+        score_threshold=0.7,
     )
     request = ChatRequest(
         model="logical-model",
@@ -306,7 +306,9 @@ def test_all_candidates_below_threshold_raises_no_route_available() -> None:
 
 
 def test_routing_weights_and_alpha_load_from_env() -> None:
-    default_settings = load_gateway_settings({})
+    default_settings = load_gateway_settings(
+        {"GATEWAY_MYSQL_PASSWORD": "test-password"}
+    )
     assert default_settings.routing_weights == RoutingWeights(
         cost=0.4,
         latency=0.3,
@@ -329,6 +331,7 @@ def test_routing_weights_and_alpha_load_from_env() -> None:
     ]
     settings = load_gateway_settings(
         {
+            "GATEWAY_MYSQL_PASSWORD": "test-password",
             "GATEWAY_CANDIDATES": json.dumps(candidates),
             "GATEWAY_ROUTING_COST_WEIGHT": "0.6",
             "GATEWAY_ROUTING_LATENCY_WEIGHT": "0.2",
