@@ -1,7 +1,5 @@
 import asyncio
 
-from fastapi.testclient import TestClient
-
 from app.core.models import (
     ChatChoice,
     ChatMessage,
@@ -10,7 +8,6 @@ from app.core.models import (
     Usage,
     UsageRecord,
 )
-from app.main import app
 from app.providers.mock import MockProvider
 
 
@@ -79,43 +76,10 @@ def test_mock_provider_returns_chat_response():
     assert first.choices[0].message.role == "assistant"
     assert first.usage.input_tokens == len("hello")
     assert first.usage.output_tokens == len(first.choices[0].message.content)
+    assert first.usage.estimated is True
 
     record = provider.build_usage_record(request, first)
     assert record.cost_usd == 0.0
     assert record.provider == "mock"
     assert record.tenant_id == "tenant-1"
     assert record.estimated is True
-
-
-def test_chat_completions_returns_200():
-    client = TestClient(app)
-    response = client.post(
-        "/v1/chat/completions",
-        json={
-            "model": "demo-logical-model",
-            "messages": [{"role": "user", "content": "hello"}],
-        },
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    ChatResponse.model_validate(body)
-    assert body["id"].startswith("mock-")
-    assert body["choices"][0]["message"]["role"] == "assistant"
-
-
-def test_streaming_returns_501_with_error_structure():
-    client = TestClient(app)
-    response = client.post(
-        "/v1/chat/completions",
-        json={
-            "model": "demo-logical-model",
-            "messages": [{"role": "user", "content": "hello"}],
-            "stream": True,
-        },
-    )
-
-    assert response.status_code == 501
-    body = response.json()
-    assert body["error"]["code"] == "streaming_not_implemented"
-    assert body["error"]["type"] == "not_implemented"

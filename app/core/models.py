@@ -20,6 +20,7 @@ class ChatRequest(BaseModel):
 class Usage(BaseModel):
     input_tokens: int = Field(..., ge=0)
     output_tokens: int = Field(..., ge=0)
+    estimated: bool = False
 
 
 class ChatChoice(BaseModel):

@@ -10,7 +10,7 @@ from app.core.models import (
     Usage,
     UsageRecord,
 )
-from app.providers.base import Provider, ProviderConfig
+from app.providers.base import Provider, ProviderConfig, StreamEvent
 
 
 DEFAULT_MOCK_CONFIG = ProviderConfig(
@@ -64,13 +64,18 @@ class MockProvider(Provider):
                     finish_reason="stop",
                 )
             ],
-            usage=Usage(input_tokens=input_tokens, output_tokens=output_tokens),
+            usage=Usage(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                estimated=True,
+            ),
         )
 
     async def stream_complete(
         self, request: ChatRequest
-    ) -> AsyncIterator[ChatResponse]:
+    ) -> AsyncIterator[StreamEvent]:
         raise NotImplementedError("MockProvider does not implement streaming")
+        yield StreamEvent()  # pragma: no cover
 
     def build_usage_record(
         self,

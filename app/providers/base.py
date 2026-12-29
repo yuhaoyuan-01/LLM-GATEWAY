@@ -1,10 +1,11 @@
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 import re
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.core.models import ChatRequest, ChatResponse
+from app.core.models import ChatRequest, ChatResponse, UsageRecord
 
 
 class ProviderConfig(BaseModel):
@@ -29,6 +30,28 @@ class ProviderConfig(BaseModel):
         return value
 
 
+@dataclass(frozen=True)
+class StreamEvent:
+    sse_data: str | None = None
+    usage_record: UsageRecord | None = None
+
+
+class ProviderCallError(Exception):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "provider_error",
+        status_code: int | None = None,
+        fallbackable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status_code = status_code
+        self.fallbackable = fallbackable
+
+
 class Provider(ABC):
     def __init__(self, config: ProviderConfig) -> None:
         self.config = config
@@ -40,5 +63,5 @@ class Provider(ABC):
     @abstractmethod
     async def stream_complete(
         self, request: ChatRequest
-    ) -> AsyncIterator[ChatResponse]:
+    ) -> AsyncIterator[StreamEvent]:
         raise NotImplementedError
