@@ -23,8 +23,10 @@ class TenantRequestLimiter:
                 limit_type="request_rate",
                 retry_after_seconds=rate_decision.retry_after_seconds,
                 remaining_quota=rate_decision.remaining_tokens,
+                rate_limit_remaining_tokens=rate_decision.remaining_tokens,
             )
 
+        remaining_quota = 0
         if self._quota_checker is not None:
             # The quota check reads committed UsageRecord rows off the event
             # loop. Because usage is recorded after the response, this check
@@ -39,9 +41,15 @@ class TenantRequestLimiter:
                     limit_type="monthly_tokens",
                     retry_after_seconds=quota_decision.retry_after_seconds,
                     remaining_quota=quota_decision.remaining_quota,
+                    rate_limit_remaining_tokens=rate_decision.remaining_tokens,
                 )
+            remaining_quota = quota_decision.remaining_quota
 
-        return LimitDecision(allowed=True)
+        return LimitDecision(
+            allowed=True,
+            remaining_quota=remaining_quota,
+            rate_limit_remaining_tokens=rate_decision.remaining_tokens,
+        )
 
 
 class TenantLimitExceeded(Exception):

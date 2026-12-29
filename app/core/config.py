@@ -5,7 +5,8 @@ import os
 from pydantic import BaseModel, Field
 
 from app.metering.pricing import ModelPricing
-from app.providers.base import ProviderConfig
+from app.providers.base import ModelCapabilities, ProviderConfig
+from app.routing.models import RoutingWeights
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODEL_MAP = {
@@ -29,6 +30,9 @@ class GatewaySettings(BaseModel):
     rate_limit_refill_per_second: float = Field(default=1.0, gt=0)
     monthly_token_quota: int = Field(default=1_000_000, ge=0)
     cache_max_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    routing_weights: RoutingWeights = Field(default_factory=RoutingWeights)
+    routing_score_threshold: float = Field(default=0.0, ge=0.0)
+    routing_latency_ewma_alpha: float = Field(default=0.2, gt=0.0, le=1.0)
 
 
 def _parse_model_pricing(raw: str | None) -> dict[str, ModelPricing]:
@@ -73,16 +77,25 @@ def load_gateway_settings(
         base_url = source.get("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL)
         fallback_base_url = source.get("DEEPSEEK_FALLBACK_BASE_URL", base_url)
         model_map = _parse_model_map(source.get("DEEPSEEK_UPSTREAM_MODEL_MAP"))
+        default_capabilities = ModelCapabilities(
+            context_window_tokens=128_000,
+            supports_tools=True,
+            supports_json=True,
+        )
         candidates = [
             ProviderConfig(
+                name="deepseek-primary",
                 base_url=base_url,
                 api_key_env="DEEPSEEK_API_KEY",
                 upstream_model_map=model_map,
+                capabilities=default_capabilities,
             ),
             ProviderConfig(
+                name="deepseek-fallback",
                 base_url=fallback_base_url,
                 api_key_env="DEEPSEEK_API_KEY",
                 upstream_model_map=model_map,
+                capabilities=default_capabilities,
             ),
         ]
 
@@ -105,5 +118,20 @@ def load_gateway_settings(
         ),
         cache_max_temperature=float(
             source.get("GATEWAY_CACHE_MAX_TEMPERATURE", "0.2")
+        ),
+        routing_weights=RoutingWeights(
+            cost=float(source.get("GATEWAY_ROUTING_COST_WEIGHT", "0.4")),
+            latency=float(
+                source.get("GATEWAY_ROUTING_LATENCY_WEIGHT", "0.3")
+            ),
+            health=float(
+                source.get("GATEWAY_ROUTING_HEALTH_WEIGHT", "0.3")
+            ),
+        ),
+        routing_score_threshold=float(
+            source.get("GATEWAY_ROUTING_SCORE_THRESHOLD", "0")
+        ),
+        routing_latency_ewma_alpha=float(
+            source.get("GATEWAY_ROUTING_LATENCY_EWMA_ALPHA", "0.2")
         ),
     )

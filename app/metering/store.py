@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS usage_records (
     cost_usd REAL,
     saved_cost_usd REAL,
     latency_ms REAL NOT NULL,
+    routing_latency_ms REAL,
     ttft_ms REAL,
     cache_hit INTEGER NOT NULL CHECK (cache_hit IN (0, 1)),
     estimated INTEGER NOT NULL CHECK (estimated IN (0, 1)),
@@ -43,11 +44,12 @@ INSERT INTO usage_records (
     cost_usd,
     saved_cost_usd,
     latency_ms,
+    routing_latency_ms,
     ttft_ms,
     cache_hit,
     estimated,
     created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -96,6 +98,10 @@ class MeteringStore:
                     connection.execute(
                         "ALTER TABLE usage_records ADD COLUMN saved_cost_usd REAL"
                     )
+                if "routing_latency_ms" not in columns:
+                    connection.execute(
+                        "ALTER TABLE usage_records ADD COLUMN routing_latency_ms REAL"
+                    )
                 connection.commit()
             self._initialized = True
 
@@ -115,6 +121,7 @@ class MeteringStore:
                     record.cost_usd,
                     record.saved_cost_usd,
                     record.latency_ms,
+                    record.routing_latency_ms,
                     record.ttft_ms,
                     int(record.cache_hit),
                     int(record.estimated),
@@ -122,6 +129,22 @@ class MeteringStore:
                 ),
             )
             connection.commit()
+
+    def latency_samples(self) -> list[tuple[str, str, float]]:
+        self._ensure_initialized()
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT provider, upstream_model, latency_ms
+                FROM usage_records
+                WHERE cache_hit = 0
+                ORDER BY created_at, rowid
+                """
+            ).fetchall()
+        return [
+            (str(row["provider"]), str(row["upstream_model"]), float(row["latency_ms"]))
+            for row in rows
+        ]
 
     def summary(
         self,

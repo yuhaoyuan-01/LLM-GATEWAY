@@ -15,6 +15,9 @@ class ChatRequest(BaseModel):
     stream: bool = False
     max_tokens: int | None = Field(default=None, ge=1)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+    tool_choice: Any | None = None
+    response_format: dict[str, Any] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -48,6 +51,7 @@ class UsageRecord(BaseModel):
     cost_usd: float | None = Field(default=None, ge=0.0)
     saved_cost_usd: float | None = Field(default=None, ge=0.0)
     latency_ms: float = Field(..., ge=0.0)
+    routing_latency_ms: float | None = Field(default=None, ge=0.0)
     ttft_ms: float | None = Field(default=None, ge=0.0)
     cache_hit: bool = False
     estimated: bool = False

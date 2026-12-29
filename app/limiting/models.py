@@ -30,6 +30,7 @@ class LimitDecision:
     limit_type: LimitType | None = None
     retry_after_seconds: float = 0.0
     remaining_quota: int = 0
+    rate_limit_remaining_tokens: int | None = None
 
 
 class LimitExceededResponse(BaseModel):

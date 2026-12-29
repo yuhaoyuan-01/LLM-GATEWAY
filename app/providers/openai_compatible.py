@@ -117,6 +117,12 @@ class OpenAICompatibleProvider(Provider):
             payload["temperature"] = request.temperature
         if request.metadata:
             payload["metadata"] = request.metadata
+        if request.tools:
+            payload["tools"] = request.tools
+        if request.tool_choice is not None:
+            payload["tool_choice"] = request.tool_choice
+        if request.response_format is not None:
+            payload["response_format"] = request.response_format
         if stream:
             payload["stream_options"] = {"include_usage": True}
         return payload
@@ -376,11 +382,31 @@ class ProviderChain:
             raise ValueError("ProviderChain requires at least two candidates")
         self._providers = tuple(providers)
 
+    @property
+    def providers(self) -> tuple[Provider, ...]:
+        return self._providers
+
+    def _ordered_providers(
+        self,
+        providers: Sequence[Provider] | None,
+    ) -> tuple[Provider, ...]:
+        if providers is None:
+            return self._providers
+        return tuple(providers)
+
     async def complete_with_provider(
-        self, request: ChatRequest
+        self,
+        request: ChatRequest,
+        *,
+        providers: Sequence[Provider] | None = None,
+        attempt_log: list[str] | None = None,
     ) -> tuple[ChatResponse, Provider]:
         last_error: ProviderCallError | None = None
-        for provider in self._providers:
+        for provider in self._ordered_providers(providers):
+            if attempt_log is not None:
+                attempt_log.append(
+                    getattr(provider, "provider_name", type(provider).__name__)
+                )
             try:
                 response = await provider.complete(request)
                 return response, provider
@@ -401,10 +427,18 @@ class ProviderChain:
         return response
 
     async def stream_complete(
-        self, request: ChatRequest
+        self,
+        request: ChatRequest,
+        *,
+        providers: Sequence[Provider] | None = None,
+        attempt_log: list[str] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         last_error: ProviderCallError | None = None
-        for provider in self._providers:
+        for provider in self._ordered_providers(providers):
+            if attempt_log is not None:
+                attempt_log.append(
+                    getattr(provider, "provider_name", type(provider).__name__)
+                )
             committed = False
             try:
                 async with aclosing(provider.stream_complete(request)) as stream:

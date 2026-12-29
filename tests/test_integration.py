@@ -257,9 +257,17 @@ def make_app(
     rate_limit_refill_per_second: float = 1.0,
     monthly_token_quota: int = 1_000_000,
     cache_max_temperature: float = 0.2,
+    provider_names: tuple[str, ...] | None = None,
 ):
     monkeypatch.setenv("TEST_UPSTREAM_API_KEY", "test-secret")
     candidates = [candidate(upstream) for upstream in upstreams]
+    if provider_names is not None:
+        if len(provider_names) != len(candidates):
+            raise ValueError("provider_names must match upstream count")
+        candidates = [
+            config.model_copy(update={"name": name})
+            for config, name in zip(candidates, provider_names)
+        ]
     if len(candidates) == 1:
         candidates.append(candidates[0].model_copy())
     settings = GatewaySettings(
@@ -597,6 +605,13 @@ def test_non_streaming_call_is_recorded_and_summary_returns_totals(
             "cache_hit_count": 0,
         }
 
+    with sqlite3.connect(tmp_path / "metering.db") as connection:
+        routing_latency_ms = connection.execute(
+            "SELECT routing_latency_ms FROM usage_records"
+        ).fetchone()[0]
+    assert routing_latency_ms is not None
+    assert routing_latency_ms >= 0.0
+
 
 def test_streaming_call_is_recorded_after_stream_ends(
     start_upstream, monkeypatch, tmp_path
@@ -639,6 +654,13 @@ def test_streaming_call_is_recorded_after_stream_ends(
         assert summary["total_input_tokens"] == 9
         assert summary["total_output_tokens"] == 2
         assert summary["total_cost_usd"] == pytest.approx(0.000013)
+
+    with sqlite3.connect(tmp_path / "metering.db") as connection:
+        routing_latency_ms = connection.execute(
+            "SELECT routing_latency_ms FROM usage_records"
+        ).fetchone()[0]
+    assert routing_latency_ms is not None
+    assert routing_latency_ms >= 0.0
 
 
 def test_rate_limit_exhaustion_returns_429_with_retry_after(
@@ -1037,3 +1059,207 @@ def test_streaming_requests_are_not_cached(
     assert len(upstream.requests) == 2
     assert summary["total_requests"] == 2
     assert summary["cache_hit_count"] == 0
+
+
+def test_no_route_request_returns_503_without_calling_upstream(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        upstream,
+        metering_db_path=tmp_path / "metering.db",
+    )
+    payload = {
+        "model": "unmapped-model",
+        "messages": [{"role": "user", "content": "ping"}],
+    }
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {
+            "code": "no_route_available",
+            "message": (
+                "no eligible upstream candidate for the requested model "
+                "and constraints"
+            ),
+            "type": "routing_error",
+        }
+    }
+    assert upstream.requests == []
+
+
+def test_trace_records_successful_request_decision_chain(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        upstream,
+        provider_names=("primary",),
+        metering_db_path=tmp_path / "trace.db",
+    )
+    payload = chat_payload()
+    payload["metadata"] = {"tenant_id": "tenant-trace"}
+    payload["messages"] = [{"role": "user", "content": "secret-prompt"}]
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+        assert response.status_code == 200
+        request_id = response.json()["id"]
+        trace_response = client.get(f"/v1/traces/{request_id}")
+
+    assert trace_response.status_code == 200
+    trace = trace_response.json()
+    assert trace["request_id"] == request_id
+    assert trace["tenant_id"] == "tenant-trace"
+    assert trace["logical_model"] == "logical-model"
+    assert trace["cache_hit"] is False
+    assert trace["limiting"]["allowed"] is True
+    assert trace["limiting"]["limit_type"] is None
+    assert trace["limiting"]["rate_limit_remaining_tokens"] is not None
+    assert trace["limiting"]["remaining_quota"] >= 0
+    assert trace["routing"]["routing_latency_ms"] >= 0
+    candidates = trace["routing"]["candidates"]
+    assert candidates
+    assert all(
+        {
+            "provider",
+            "upstream_model",
+            "score",
+            "cost_score",
+            "latency_score",
+            "health_score",
+        }
+        <= candidate.keys()
+        for candidate in candidates
+    )
+    assert candidates[0]["provider"] == "primary"
+    assert candidates[0]["upstream_model"] == "upstream-model"
+    assert trace["actual_provider"] == "primary"
+    assert trace["fallback_triggered"] is False
+    assert trace["attempted_providers"] == ["primary"]
+    assert trace["usage_record"]["request_id"] == request_id
+    assert trace["usage_record"]["cache_hit"] is False
+    assert trace["usage_record"]["routing_latency_ms"] is not None
+    assert "secret-prompt" not in trace_response.text
+    assert '"messages"' not in trace_response.text
+
+
+def test_trace_marks_fallback_and_attempted_providers(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    primary = start_upstream(status_responder(503))
+    secondary = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        primary,
+        secondary,
+        provider_names=("primary", "fallback"),
+        metering_db_path=tmp_path / "fallback.db",
+    )
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=chat_payload())
+        assert response.status_code == 200
+        trace_response = client.get(f"/v1/traces/{response.json()['id']}")
+
+    assert trace_response.status_code == 200
+    trace = trace_response.json()
+    assert trace["cache_hit"] is False
+    assert trace["actual_provider"] == "fallback"
+    assert trace["fallback_triggered"] is True
+    assert trace["attempted_providers"] == ["primary", "fallback"]
+    assert {
+        candidate["provider"] for candidate in trace["routing"]["candidates"]
+    } == {"primary", "fallback"}
+    assert trace["usage_record"]["provider"] == "fallback"
+
+
+def test_trace_for_cache_hit_and_missing_trace(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    upstream = start_upstream(json_responder())
+    app = make_app(
+        monkeypatch,
+        upstream,
+        model_pricing={
+            "upstream-model": ModelPricing(
+                input_usd_per_million_tokens=1.0,
+                output_usd_per_million_tokens=2.0,
+            )
+        },
+        metering_db_path=tmp_path / "cache-trace.db",
+    )
+
+    with TestClient(app) as client:
+        first = client.post("/v1/chat/completions", json=chat_payload())
+        second = client.post("/v1/chat/completions", json=chat_payload())
+        assert first.status_code == 200
+        assert second.status_code == 200
+        trace_response = client.get(
+            f"/v1/traces/{second.json()['id']}"
+        )
+        missing_response = client.get("/v1/traces/does-not-exist")
+
+    assert trace_response.status_code == 200
+    trace = trace_response.json()
+    assert trace["cache_hit"] is True
+    assert trace["routing"] is None
+    assert trace["actual_provider"] == "openai-compatible"
+    assert trace["fallback_triggered"] is False
+    assert trace["attempted_providers"] == []
+    assert trace["usage_record"]["cache_hit"] is True
+    assert trace["usage_record"]["cost_usd"] == 0.0
+    assert trace["usage_record"]["saved_cost_usd"] > 0
+    assert missing_response.status_code == 404
+    assert missing_response.json()["error"]["code"] == "trace_not_found"
+
+
+def test_streaming_request_writes_trace_after_stream_ends(
+    start_upstream,
+    monkeypatch,
+    tmp_path,
+):
+    primary = start_upstream(status_responder(503))
+    secondary = start_upstream(sse_responder(stream_chunks(("Hello",))))
+    app = make_app(
+        monkeypatch,
+        primary,
+        secondary,
+        provider_names=("primary", "fallback"),
+        metering_db_path=tmp_path / "stream-trace.db",
+    )
+
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json=chat_payload(stream=True),
+        ) as response:
+            assert response.status_code == 200
+            body = "".join(response.iter_text())
+        trace_response = client.get("/v1/traces/chatcmpl-stream")
+
+    assert "Hello" in body
+    assert trace_response.status_code == 200
+    trace = trace_response.json()
+    assert trace["cache_hit"] is False
+    assert trace["routing"] is not None
+    assert trace["actual_provider"] == "fallback"
+    assert trace["fallback_triggered"] is True
+    assert trace["attempted_providers"] == ["primary", "fallback"]
+    assert trace["usage_record"]["request_id"] == "chatcmpl-stream"
+    assert trace["usage_record"]["routing_latency_ms"] is not None
+    assert "ping" not in trace_response.text

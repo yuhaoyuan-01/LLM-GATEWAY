@@ -43,6 +43,7 @@ async def enforce_tenant_limits(request: Request) -> None:
     limiter: TenantRequestLimiter = request.app.state.limiter
     tenant_id = await _tenant_id_from_request(request)
     decision = await limiter.check(tenant_id)
+    request.state.limit_decision = decision
     if not decision.allowed:
         raise TenantLimitExceeded(decision)
 
